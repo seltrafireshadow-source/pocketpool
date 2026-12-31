@@ -22,7 +22,16 @@ PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
 command -v curl >/dev/null 2>&1 || pkg install -y curl
 command -v proot >/dev/null 2>&1 || pkg install -y proot
 [ -f "$PREFIX/etc/tls/cert.pem" ] || pkg install -y ca-certificates
-pkg install -y curl-impersonate || true
+if ! command -v curl-impersonate-chrome >/dev/null 2>&1; then
+  echo "Downloading curl-impersonate (Android aarch64, browser TLS fingerprint) ..."
+  curl -L -o ci.tar.gz "https://github.com/lexiforest/curl-impersonate/releases/latest/download/curl-impersonate-v2.5.0.aarch64-linux-android.tar.gz" \
+    && mkdir -p ci_extract \
+    && tar -xzf ci.tar.gz -C ci_extract \
+    && find ci_extract -name "curl-impersonate-*" -type f -exec mv {} "$HOME/.local/bin/" \; \
+    && chmod +x "$HOME/.local/bin"/curl-impersonate-* \
+    && rm -rf ci.tar.gz ci_extract \
+    || echo "      (curl-impersonate download failed; continuing with plain curl)"
+fi
 mkdir -p "$HOME/.local/bin"
 ARCH="$(uname -m)"
 case "$ARCH" in
