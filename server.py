@@ -124,13 +124,12 @@ def _curl_env():
 
 
 def _curl_bin():
-    """Prefer a curl-impersonate wrapper (browser TLS fingerprint) if installed."""
+    """Prefer the real curl-impersonate binary (browser TLS fingerprint) if installed."""
     if _transport_override:
         return _transport_override
     if _curl_bin_cache:
         return _curl_bin_cache[0]
-    # wrapper scripts (curl_chrome151) pass --impersonate themselves; prefer them
-    for n in ("curl_chrome151", "curl-impersonate", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
+    for n in ("curl-impersonate", "curl_chrome151", "curl-impersonate-chrome", "curl"):
         p = resolve_bin(n)
         if p:
             _curl_bin_cache.append(p)
@@ -139,6 +138,19 @@ def _curl_bin():
     _curl_bin_cache.append("curl")
     dlog("provider", "transport binary: curl")
     return "curl"
+
+
+def _curl_prefix(binary=None):
+    """Command prefix for the transport: Termux has no /bin/sh, so wrapper scripts
+    (curl_chrome151) are run via `sh`, and the real binary gets --impersonate."""
+    b = binary or _curl_bin()
+    base = os.path.basename(b).lower()
+    if base.startswith("curl_chrome"):
+        # wrapper script: needs a POSIX sh (Termux has $PREFIX/bin/sh, not /bin/sh)
+        return ["sh", b]
+    if "impersonate" in base:
+        return [b, "--impersonate", "chrome151"]
+    return [b]
 
 
 
@@ -954,7 +966,7 @@ def call_provider(provider, body, timeout=None):
     url = base + "/chat/completions"
     payload = json.dumps(body)
     to = int(timeout or provider.get("timeout", 120))
-    cmd = [_curl_bin(), "-sS", "-X", "POST", url,
+    cmd = _curl_prefix() + ["-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "-H", "Accept: application/json",
            "--connect-timeout", "15",
@@ -1491,7 +1503,7 @@ def _is_impersonate(binary):
 
 
 def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeout=20):
-    cmd = [binary, "-sS", "-X", "POST", url,
+    cmd = _curl_prefix(binary) + ["-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "--connect-timeout", "10", "--max-time", str(timeout),
            "-w", "\n---ST:%{http_code}---", "-d", payload]
@@ -1531,7 +1543,7 @@ def run_selftest(cfg):
     payload = json.dumps({"model": (provider.get("models") or ["big-pickle"])[0], "max_tokens": 8,
                           "messages": [{"role": "user", "content": "Reply with OK"}]})
     bins = []
-    for n in ("curl_chrome151", "curl-impersonate", "curl_chrome150", "curl-impersonate-chrome", "curl"):
+    for n in ("curl-impersonate", "curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl"):
         p = resolve_bin(n)
         if p and p not in bins and os.path.exists(p):
             bins.append(p)
@@ -1598,7 +1610,7 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     _tries = 0
     while True:
         warp_proxy = get_warp_proxy() if _provider_uses_warp(provider) else ""
-        cmd = [_curl_bin(), "-sS", "-N", "-X", "POST", url,
+        cmd = _curl_prefix() + ["-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
                "--connect-timeout", "15", "--max-time", str(to + 10),
                "-D", "-", "-d", payload]
