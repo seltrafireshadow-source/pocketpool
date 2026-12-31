@@ -3,12 +3,12 @@
 """
 PocketPool — OpenCode Free
 ==========================
-Server web satu file untuk Termux. Pakai provider OpenCode Free.
+A single-file web server for Termux. Uses the OpenCode Free provider.
 
-Fitur: manajemen token, API kompatibel-OpenAI, dan routing jaringan
-(WARP/Tor) untuk koneksi yang stabil.
+Features: API key management, OpenAI-compatible API, and network routing
+(WARP/Tor) for stable connections.
 
-Jalankan:  python server.py   (atau:  bash start.sh)
+Run:  python server.py   (or:  bash start.sh)
 Dashboard: http://localhost:8080
 """
 
@@ -57,9 +57,9 @@ DEFAULT_CONFIG = {
     "egress": {
         "backend": "warp",            # warp | external | tor | none
         "warpProtocol": "wireguard",
-        "autoRotate": True,           # rotasi otomatis saat kena limit
+        "autoRotate": True,           # auto-rotate on limit
         "rotateMode": "auto",          # auto | manual
-        "resumeAfterRotation": True,  # retry request setelah rotate
+        "resumeAfterRotation": True,  # retry request after rotate
         "maxRotationsPerHour": 30,
         "wgcfBin": "wgcf",
         "wireproxyBin": "wireproxy",
@@ -197,7 +197,7 @@ def log_activity(entry):
 
 
 # --------------------------------------------------------------------------
-# Mesin Egress / Routing jaringan
+# Egress engine / network routing
 # --------------------------------------------------------------------------
 def egress_data_dir(cfg):
     e = cfg["egress"]
@@ -250,7 +250,7 @@ def hourly_cap_ok(cfg):
     return st.get("hourlyCount", 0) < cap
 
 
-# --- wireproxy (WARP tunnel -> HTTP proxy lokal) ---
+# --- wireproxy (WARP tunnel -> local HTTP proxy) ---
 _wireproxy = {"proc": None, "proxy_url": "", "conf_path": ""}
 _wireproxy_lock = threading.Lock()
 
@@ -313,7 +313,7 @@ def start_wireproxy(cfg, profile_text):
         _wireproxy["proxy_url"] = proxy_url
         _wireproxy["conf_path"] = str(conf_path)
 
-    # tunggu tunnel siap: probe warp=on lewat proxy
+    # wait for tunnel ready: probe warp=on via proxy
     ready = False
     exit_ip = ""
     import time as _t
@@ -526,7 +526,7 @@ def detect_limit_error(status, body_text):
 
 
 # --------------------------------------------------------------------------
-# Proxy ke OpenCode Free (+ auto-rotate saat kena limit)
+# Proxy to OpenCode Free (+ auto-rotate on limit)
 # --------------------------------------------------------------------------
 def call_provider(provider, body, timeout=None):
     """Panggil provider via curl (fingerprint TLS diterima opencode.ai, hindari Error 1010).
@@ -562,7 +562,7 @@ def call_provider(provider, body, timeout=None):
     if m:
         status = int(m.group(1))
         raw = raw[: m.start()] + raw[m.end():]
-    # Pisahkan headers & body (-D - mencetak headers sebelum body)
+    # split headers & body (-D - prints headers before body)
     sep = raw.find("\r\n\r\n")
     if sep != -1:
         header_txt, body_txt = raw[:sep], raw[sep + 4:]
@@ -746,9 +746,10 @@ HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h2>Network &amp; Routing</h2>
       <p class="muted small">Route requests through WARP/Tor for stable connections. Rotating the network identity keeps connections reliable.</p>
+      <p class="muted small"><b>Reset</b> = clear local usage counters. <b>Rotate</b> = switch to a new network identity (new IP). <b>Reset counters + rotate IP</b> = do both.</p>
       <div class="row" style="margin-top:10px">
-        <button class="ok" onclick="doResetRotate()">Reset &amp; Rotate now</button>
-        <button class="ghost" onclick="doRotate()">Rotate only</button>
+        <button class="ok" onclick="doResetRotate()">Reset counters + rotate IP</button>
+        <button class="ghost" onclick="doRotate()">Rotate IP only</button>
         <button class="ghost" onclick="doProbe()">Test connection</button>
         <button class="ghost" onclick="refreshEgress()">Refresh</button>
         <span id="probeResult" class="muted small"></span>
