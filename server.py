@@ -958,20 +958,33 @@ def proxy_chat_stream(handler, provider, body, cfg):
         except FileNotFoundError:
             handler.send_json({"error": {"message": "curl not found. Run: pkg install curl"}}, status=502)
             return
-        # wait for response headers file
-        for _ in range(200):
-            if hfile.exists() and hfile.stat().st_size > 0:
-                break
+        # wait until the headers file is written and stable
+        # (via an HTTP proxy it contains a CONNECT prelude block + the real block)
+        _last_size, _stable = -1, 0
+        for _ in range(250):
+            try:
+                sz = hfile.stat().st_size if hfile.exists() else 0
+            except Exception:
+                sz = 0
+            if sz > 0 and sz == _last_size:
+                _stable += 1
+                if _stable >= 3:
+                    break
+            else:
+                _stable = 0
+                _last_size = sz
             if proc.poll() is not None:
                 break
             _t.sleep(0.1)
         status, ctype = 0, "text/event-stream"
         try:
             head = hfile.read_text(errors="replace")
-            m = re.search(r"HTTP/\S+ (\d+)", head)
+            blocks = [b for b in head.split("\r\n\r\n") if b.strip()]
+            last = blocks[-1] if blocks else ""
+            m = re.search(r"HTTP/\S+ (\d+)", last)
             if m:
                 status = int(m.group(1))
-            cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", head)
+            cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", last)
             if cm:
                 ctype = cm.group(1).strip().split(";")[0]
         except Exception:
