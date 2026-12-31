@@ -28,7 +28,7 @@ case "$ARCH" in
   *)             SUFFIX="arm64" ;;
 esac
 
-echo "[2/4] wgcf (registrasi identitas Cloudflare WARP) ..."
+echo "[2/4] wgcf (Cloudflare WARP identity registration) ..."
 if command -v wgcf >/dev/null 2>&1; then
   echo "      OK: $(wgcf --version 2>&1 | head -1)"
 else
@@ -42,9 +42,9 @@ else
   echo "      wgcf -> ~/.local/bin/wgcf"
 fi
 
-echo "[3/4] wireproxy (tunnel WARP -> HTTP proxy lokal) ..."
+echo "[3/4] wireproxy (WARP tunnel -> local HTTP proxy) ..."
 if command -v wireproxy >/dev/null 2>&1; then
-  echo "      OK: wireproxy sudah ada"
+  echo "      OK: wireproxy already installed"
 else
   URL="https://github.com/windtf/wireproxy/releases/latest/download/wireproxy_linux_${SUFFIX}.tar.gz"
   echo "      Downloading wireproxy (linux_${SUFFIX}) ..."
@@ -58,12 +58,12 @@ else
   echo "      wireproxy -> ~/.local/bin/wireproxy"
 fi
 
-echo "[4/4] Membuat skrip executable ..."
+echo "[4/4] Making scripts executable ..."
 chmod +x start.sh server.py 2>/dev/null || true
 
 echo ""
 echo "============================================================"
-echo "  Setup selesai. Jalankan server:"
+echo "  Setup done. Run the server:"
 echo "      bash start.sh"
-echo "  Lalu buka browser:  http://localhost:8080"
+echo "  Then open browser:  http://localhost:8080"
 echo "============================================================"
