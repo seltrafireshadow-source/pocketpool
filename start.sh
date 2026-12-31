@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
-#  Termux AI Lite — jalankan server
-#  Jalankan:  bash start.sh
-#  Lalu buka: http://localhost:8080
+#  PocketPool — run the server
+#  Run:  bash start.sh
+#  Then open: http://localhost:8080
 # ============================================================
 cd "$(dirname "$0")"
 
