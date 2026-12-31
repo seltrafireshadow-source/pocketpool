@@ -574,7 +574,7 @@ def rotate_warp(cfg):
                 dlog("warp", "fresh register failed; restored previous account", "WARN")
             except Exception as ex:
                 dlog("warp", f"restore failed: {ex}", "ERROR")
-        g = subprocess.run([wgcf, "generate"], capture_output=True, text=True, timeout=60, cwd=str(data_dir))
+        g = subprocess.run(_maybe_proot(wgcf, ["generate"]), capture_output=True, text=True, timeout=60, cwd=str(data_dir), env=_go_env())
         dlog("warp", f"generate rc={g.returncode} out={((g.stderr or '') + (g.stdout or ''))[-300:]!r}")
     except subprocess.TimeoutExpired:
         return {"ok": False, "backend": "warp", "error": "wgcf register timeout"}
