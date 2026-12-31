@@ -334,9 +334,15 @@ def start_wireproxy(cfg, profile_text):
                 break
         except Exception:
             continue
+    if not ready:
+        try:
+            tail = log_path.read_text(errors="replace").strip().splitlines()[-5:]
+            _wireproxy["lastError"] = " | ".join(tail) if tail else "wireproxy produced no output"
+        except Exception:
+            _wireproxy["lastError"] = ""
     return {
         "ok": True, "proxy_url": proxy_url, "ready": ready, "exit_ip": exit_ip,
-        "note": "wireproxy aktif (warp=on)." if ready else "wireproxy dijalankan (warp=on belum terverifikasi).",
+        "note": "wireproxy active (warp=on)." if ready else "wireproxy started (warp=on not yet verified).",
     }
 
 
@@ -976,7 +982,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "storedExitIp": st.get("currentExitIp"), "wireproxyRunning": bool(get_warp_proxy()),
                                    "wgcfFound": bool(resolve_bin(cfg["egress"].get("wgcfBin") or "wgcf")),
                                    "wireproxyFound": bool(resolve_bin(cfg["egress"].get("wireproxyBin") or "wireproxy")),
-                                   "wireproxyLog": log})
+                                   "wireproxyLog": log,
+                                   "wireproxyError": _wireproxy.get("lastError", "")})
         if path == "/v1/models":
             cfg = load_config()
             models = []
