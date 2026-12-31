@@ -314,6 +314,30 @@ def active_provider(cfg):
     return p
 
 
+def _fit_model(provider, body):
+    """Make the request's model match the chosen pool (pools refuse foreign model names)."""
+    want = body.get("model")
+    models = provider.get("models") or []
+    if want and (not models or want in models):
+        return False
+    if models:
+        new = models[0]
+        dlog("pool", f"model {want!r} not served by {provider.get('name')}; using {new!r}")
+        body["model"] = new
+        return True
+    return False
+
+
+def _provider_for_body(cfg, body):
+    """Pick the provider from the requested model, else the currently active free pool."""
+    want = body.get("model")
+    if want:
+        for p in cfg.get("providers", []):
+            if want in (p.get("models") or []):
+                return p
+    return active_provider(cfg)
+
+
 def default_provider(cfg):
     name = cfg["settings"].get("defaultProvider")
     p = find_provider(cfg, name)
@@ -1129,13 +1153,14 @@ def proxy_chat(handler, body):
     cfg = load_config()
     provider = find_provider(cfg, body.get("provider")) if body.get("provider") else None
     if not provider:
-        provider = active_provider(cfg)
+        provider = _provider_for_body(cfg, body)
     if not provider:
         handler.send_json({"error": {"message": "No provider configured."}}, status=500)
         return
 
     if not body.get("model") and provider.get("models"):
         body["model"] = provider["models"][0]
+    _fit_model(provider, body)
 
     st = load_egress_state()
     st["usage"]["requests"] = st["usage"].get("requests", 0) + 1
@@ -1455,13 +1480,14 @@ def handle_responses(handler, body, token_name):
     cfg = load_config()
     provider = find_provider(cfg, body.get("provider")) if body.get("provider") else None
     if not provider:
-        provider = active_provider(cfg)
+        provider = _provider_for_body(cfg, body)
     if not provider:
         handler.send_json({"error": {"message": "No provider configured."}}, status=500)
         return
     msgs, tools = _responses_to_messages(body)
     chat_body = {"model": body.get("model") or (provider.get("models") or ["big-pickle"])[0],
                  "messages": msgs, "stream": bool(body.get("stream"))}
+    _fit_model(provider, chat_body)
     if tools:
         chat_body["tools"] = tools
     if body.get("tool_choice") is not None:
