@@ -173,7 +173,8 @@ def _curl_prefix(binary=None):
         imp = ["--impersonate", "chrome151"]
     if imp is not None:
         ca = _ca_bundle()
-        return [b] + imp + (["--cacert", ca] if ca else [])
+        # --impersonate makes curl advertise br/gzip/deflate, so --compressed is required
+        return [b] + imp + ["--compressed"] + (["--cacert", ca] if ca else [])
     return [b]
 
 
@@ -1009,20 +1010,21 @@ def call_provider(provider, body, timeout=None):
             cmd += ["-6"]
     dlog("provider", f"POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20, env=_curl_env())
+        r = subprocess.run(cmd, capture_output=True, timeout=to + 20, env=_curl_env())
     except FileNotFoundError:
         raise RuntimeError("curl not found. Run: pkg install curl")
     except subprocess.TimeoutExpired:
         raise RuntimeError("request provider timeout")
 
-    raw = r.stdout or ""
+    raw = (r.stdout or b"").decode("utf-8", "replace")
     status = 0
     m = re.search(r"---LARPSTATUS:(\d+)---", raw)
     if m:
         status = int(m.group(1))
         raw = raw[: m.start()] + raw[m.end():]
     if status == 0:
-        dlog("provider", f"curl failed rc={r.returncode} cmd={cmd[:3]} stderr={((r.stderr or '').strip()[-200:])!r} stdout={raw[:80]!r}", "WARN")
+        _err = (r.stderr or b"").decode("utf-8", "replace").strip()[-200:]
+        dlog("provider", f"curl failed rc={r.returncode} cmd={cmd[:3]} stderr={_err!r} stdout={raw[:80]!r}", "WARN")
     # split headers & body (-D - prints headers before body)
     sep = raw.find("\r\n\r\n")
     if sep != -1:
@@ -1541,15 +1543,15 @@ def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeou
         cmd += ["-6"]
     t0 = time.time()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10, env=_curl_env())
-        raw = r.stdout or ""
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout + 10, env=_curl_env())
+        raw = (r.stdout or b"").decode("utf-8", "replace")
         status = 0
         body = raw
         m = re.search(r"---ST:(\d+)---", raw)
         if m:
             status = int(m.group(1))
             body = raw[:m.start()]
-        err = (r.stderr or "").strip()[-160:]
+        err = (r.stderr or b"").decode("utf-8", "replace").strip()[-160:]
     except Exception as e:
         status, body, err = 0, "", str(e)[:160]
     return {"status": status, "ms": int((time.time() - t0) * 1000), "body": body.strip()[:160], "err": err}
@@ -1683,14 +1685,16 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         if _cm:
             ctype = _cm.group(1).decode(errors="replace").strip().split(";")[0]
         if status == 0:
+            _err = ""
+            try:
+                proc.wait(timeout=3)          # curl has already exited on a connect failure
+                _err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()[-200:]
+            except Exception:
+                pass
             try:
                 proc.kill()
             except Exception:
                 pass
-            try:
-                _err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()[-200:]
-            except Exception:
-                _err = ""
             dlog("provider", f"stream connect failed status=0 cmd={cmd[:3]} stderr={_err!r}", "WARN")
         if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
             try:
