@@ -140,20 +140,40 @@ def _curl_bin():
     return "curl"
 
 
+def _ca_bundle():
+    """CA bundle for BoringSSL-based curl-impersonate (Termux keeps it under $PREFIX)."""
+    cands = [
+        os.path.join(os.environ.get("PREFIX", ""), "etc", "tls", "cert.pem"),
+        os.path.join(os.environ.get("PREFIX", ""), "etc", "ssl", "certs", "ca-certificates.crt"),
+        "/data/data/com.termux/files/usr/etc/tls/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/cert.pem",
+    ]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return ""
+
+
 def _curl_prefix(binary=None):
-    """Command prefix for the transport: Termux has no /bin/sh, so wrapper scripts
-    (curl_chrome151) are run via `sh`, and the real binary gets --impersonate."""
+    """Command prefix for the transport. Termux has no /bin/sh, so wrapper scripts
+    (curl_chrome151) use the real binary beside them; BoringSSL needs --cacert."""
     b = binary or _curl_bin()
     base = os.path.basename(b).lower()
+    imp = None
     if base.startswith("curl_chrome"):
         # wrapper script (shebang /bin/sh breaks on Termux): prefer the real binary beside it
         real = os.path.join(os.path.dirname(b), "curl-impersonate")
         if os.path.exists(real):
-            ver = base[len("curl_chrome"):] or "151"
-            return [real, "--impersonate", "chrome" + ver]
-        return ["sh", b]
-    if "impersonate" in base:
-        return [b, "--impersonate", "chrome151"]
+            imp = ["--impersonate", "chrome" + (base[len("curl_chrome"):] or "151")]
+            b = real
+        else:
+            return ["sh", b]
+    elif "impersonate" in base:
+        imp = ["--impersonate", "chrome151"]
+    if imp is not None:
+        ca = _ca_bundle()
+        return [b] + imp + (["--cacert", ca] if ca else [])
     return [b]
 
 
