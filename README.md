@@ -40,7 +40,7 @@ Endpoint: `https://opencode.ai/inference/openai/v1/chat/completions`
 1. Jalankan server, buka dashboard, buat token (tab **Token**).
 2. Di CLI HP-mu (CLI OpenAI-compatible apa pun):
    - **Base URL**: `http://localhost:8080/v1`
-   - **API key**: token `larp_...`
+   - **API key**: token `tal_...`
 3. Tab **Network**: pilih backend (default `warp`).
 
 ## Backend routing (tab Network)
@@ -48,7 +48,7 @@ Endpoint: `https://opencode.ai/inference/openai/v1/chat/completions`
 | Backend | Cara kerja |
 | --- | --- |
 | `warp` (default) | Rotasi identitas jaringan via `wgcf` + `wireproxy`. |
-| `external` | Delegasi ke server lain (`/_larpcode/egress/rotate`). |
+| `external` | Delegasi ke server lain (`/_egress/rotate`). |
 | `tor` | Sirkuit Tor baru. |
 | `none` | Tanpa routing (fallback). |
 

@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
         "host": "0.0.0.0",
         "port": 8080,
         "defaultProvider": "OpenCode Free",
+        "displayName": "",
     },
     "providers": [
         {
@@ -55,6 +56,7 @@ DEFAULT_CONFIG = {
         "backend": "warp",            # warp | external | tor | none
         "warpProtocol": "wireguard",
         "autoRotate": True,           # rotasi otomatis saat kena limit
+        "rotateMode": "auto",          # auto | manual
         "resumeAfterRotation": True,  # retry request setelah rotate
         "maxRotationsPerHour": 30,
         "wgcfBin": "wgcf",
@@ -82,7 +84,7 @@ def local_ip():
 
 
 def gen_token():
-    return "larp_" + secrets.token_urlsafe(24)
+    return "tal_" + secrets.token_urlsafe(24)
 
 
 def gen_id():
@@ -126,9 +128,6 @@ def load_config():
             except Exception as e:
                 print(f"[warn] config.json rusak, pakai default: {e}", file=sys.stderr)
         _config = json.loads(json.dumps(DEFAULT_CONFIG))
-        _config["tokens"].append(
-            {"id": gen_id(), "token": gen_token(), "name": "default", "provider": "", "createdAt": now_iso()}
-        )
         save_config()
         return _config
 
@@ -388,7 +387,7 @@ def rotate_external(cfg):
     if not url:
         return {"ok": False, "backend": "external", "error": "externalServerUrl kosong."}
     try:
-        req = urllib.request.Request(url + "/_larpcode/egress/rotate", data=b"{}", method="POST",
+        req = urllib.request.Request(url + "/_egress/rotate", data=b"{}", method="POST",
                                      headers={"Content-Type": "application/json"})
         resp = urllib.request.urlopen(req, timeout=60)
         data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -589,7 +588,7 @@ def proxy_chat(handler, body):
         return
 
     # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
-    if cfg["egress"].get("autoRotate", True) and detect_limit_error(status, data.decode("utf-8", "replace")):
+    if cfg["egress"].get("rotateMode", "auto") == "auto" and detect_limit_error(status, data.decode("utf-8", "replace")):
         rot = rotate_identity(cfg)
         if rot.get("ok") and cfg["egress"].get("resumeAfterRotation", True):
             try:
@@ -687,7 +686,7 @@ HTML = r"""<!DOCTYPE html>
       </div>
       <p class="muted" style="margin-top:12px">Provider: <b>OpenCode Free</b> (big-pickle, deepseek-v4.1-flash-free, beam-free) — tanpa API key.</p>
       <p>CLI HP diarahkan ke:</p>
-      <p><code id="epUrl">http://localhost:8080/v1</code></p>
+      <p><code id="epUrl">http://localhost:8080/v1</code> <button class="ghost small" onclick="copyText(document.getElementById('epUrl').textContent)">Salin</button></p>
     </div>
     <div class="card">
       <h2>Aktivitas terakhir</h2>
@@ -728,6 +727,9 @@ HTML = r"""<!DOCTYPE html>
             <option value="none">none (reset counter saja)</option>
           </select>
         </div>
+        <div><label>Mode rotasi</label>
+          <select id="eMode"><option value="auto">auto (saat kena limit)</option><option value="manual">manual (tombol)</option></select>
+        </div>
         <div><label>Cap rotasi / jam</label><input id="eCap" type="number" value="30"></div>
         <div><label>wgcf binary</label><input id="eWgcf" placeholder="wgcf"></div>
         <div><label>External server URL (backend=external)</label><input id="eLarp" placeholder="http://127.0.0.1:4096"></div>
@@ -751,7 +753,7 @@ HTML = r"""<!DOCTYPE html>
         <div style="flex:1;min-width:200px"><label>Nama token</label><input id="tokName" placeholder="hp-ku"></div>
         <div style="align-self:flex-end"><button onclick="createToken()">+ Buat Token</button></div>
       </div>
-      <div id="tokResult" class="hidden" style="margin-top:12px"><label>Token baru (salin):</label><code id="tokValue"></code></div>
+      <div id="tokResult" class="hidden" style="margin-top:12px"><label>Token baru (muncul sekali, salin sekarang):</label><code id="tokValue"></code> <button class="ghost small" onclick="copyText(document.getElementById('tokValue').textContent)">Salin</button></div>
     </div>
     <div class="card">
       <h2>Daftar token</h2>
@@ -764,6 +766,7 @@ HTML = r"""<!DOCTYPE html>
       <h2>Pengaturan server</h2>
       <div class="grid2">
         <div><label>Host</label><input id="sHost" placeholder="0.0.0.0"></div>
+        <div><label>Nama tampilan (opsional, utk URL)</label><input id="sName" placeholder="mis. hpku.local"></div>
         <div><label>Port</label><input id="sPort" type="number" placeholder="8080"></div>
       </div>
       <div class="row" style="margin-top:12px"><button onclick="saveSettings()">Simpan</button><span class="muted small">Restart server utk ganti port.</span></div>
@@ -787,7 +790,7 @@ function fmtTime(iso){try{return new Date(iso).toLocaleTimeString();}catch{retur
 async function refresh(){
   CFG=await api("/api/config");const st=await api("/api/status");
   $("#pillUrl").textContent=st.url;$("#stTokens").textContent=CFG.tokens.length;$("#stPort").textContent=CFG.settings.port;
-  $("#epUrl").textContent=st.url+"/v1";$("#epUrl2").textContent=st.url+"/v1";
+  const hn=(CFG.settings.displayName||"").trim();$("#epUrl").textContent=hn?("http://"+hn+":"+st.port+"/v1"):st.url+"/v1";$("#epUrl2").textContent=$("#epUrl").textContent;$("#sName").value=CFG.settings.displayName||"";
   renderTokens();renderActivity(st.activity||[]);await refreshEgress();
 }
 async function refreshEgress(){
@@ -796,19 +799,22 @@ async function refreshEgress(){
   $("#egBackend").textContent=e.backend||"—";$("#egIdentity").textContent=(s.currentIdentity||"—").slice(0,18);
   $("#egExitIp").textContent=s.currentExitIp||EG.currentPublicIp||"—";$("#egCount").textContent=(s.hourlyCount||0)+" / "+(e.maxRotationsPerHour||30);
   $("#egBurned").textContent=(s.burnedIps||[]).length;$("#egRequests").textContent=(s.usage?.requests||0);
-  $("#eBackend").value=e.backend||"warp";$("#eCap").value=e.maxRotationsPerHour||30;$("#eWgcf").value=e.wgcfBin||"wgcf";$("#eLarp").value=e.externalServerUrl||"";
+  $("#eBackend").value=e.backend||"warp";$("#eMode").value=e.rotateMode||"auto";$("#eCap").value=e.maxRotationsPerHour||30;$("#eWgcf").value=e.wgcfBin||"wgcf";$("#eLarp").value=e.externalServerUrl||"";
   $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;
   const tr=$("#tblRot tbody");tr.innerHTML="";(s.rotations||[]).slice().reverse().slice(0,30).forEach(r=>{const row=document.createElement("tr");row.innerHTML=`<td>${fmtTime(r.time)}</td><td>${r.backend}</td><td><code>${(r.newIdentity||"—").slice(0,24)}</code></td><td>${r.outcome}${r.error?" — "+r.error:""}</td>`;tr.appendChild(row);});
 }
-function renderTokens(){const tb=$("#tblTokens tbody");tb.innerHTML="";CFG.tokens.forEach(t=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${t.name}</td><td><code>${t.token}</code></td><td>${fmtTime(t.createdAt)}</td><td><button class="danger small" onclick="revokeToken('${t.id}')">Hapus</button></td>`;tb.appendChild(tr);});}
+function copyText(s){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(()=>toast("Disalin ke clipboard")).catch(()=>fallbackCopy(s));}else fallbackCopy(s);}
+function fallbackCopy(s){const ta=document.createElement("textarea");ta.value=s;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");toast("Disalin");}catch(e){toast("Gagal salin",false);}ta.remove();}
+function maskTok(t){return t.length>14?t.slice(0,10)+"…"+t.slice(-4):t;}
+function renderTokens(){const tb=$("#tblTokens tbody");tb.innerHTML="";CFG.tokens.forEach(t=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${t.name}</td><td><code>${maskTok(t.token)}</code> <button class="ghost small" onclick="copyText('${t.token}')">Salin</button></td><td>${fmtTime(t.createdAt)}</td><td><button class="danger small" onclick="revokeToken('${t.id}')">Hapus</button></td>`;tb.appendChild(tr);});}
 function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";rows.slice().reverse().slice(0,20).forEach(a=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${fmtTime(a.time)}</td><td>${a.token}</td><td>${a.model}</td><td>${a.provider}</td><td>${a.status}</td>`;tb.appendChild(tr);});}
 
 async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("Token dibuat");refresh();}
 async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("Token dihapus");refresh();}
-async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
-async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
-async function doResetRotate(){$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counter direset. Rotasi: <b>"+(r.rotation?.ok?"OK":"GAGAL")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
-async function doRotate(){$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"GAGAL")+"</b> — "+(r.identity||r.error||"");toast("Rotasi selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
+async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
+async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
+async function doResetRotate(){if(!confirm("Reset counter + rotasi sekarang? (memakai kuota rotasi jam ini)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counter direset. Rotasi: <b>"+(r.rotation?.ok?"OK":"GAGAL")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
+async function doRotate(){if(!confirm("Lakukan rotasi sekarang? (memakai kuota rotasi jam ini)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"GAGAL")+"</b> — "+(r.identity||r.error||"");toast("Rotasi selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
 
 document.querySelectorAll(".tab").forEach(t=>{t.onclick=()=>{document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));t.classList.add("active");["dash","egress","tokens","settings"].forEach(n=>{$("#tab-"+n).classList.toggle("hidden",n!==t.dataset.tab);});};});
 refresh().catch(e=>toast("Gagal memuat: "+e.message,false));
@@ -999,9 +1005,12 @@ def main():
     print(f"  API CLI   : http://{ip}:{port}/v1")
     print(f"  Provider  : OpenCode Free  |  Backend: {cfg['egress'].get('backend')}")
     print("-" * 58)
-    print("  Token default (pakai untuk CLI HP):")
-    for t in cfg["tokens"]:
-        print(f"    - {t['name']}: {t['token']}")
+    if cfg["tokens"]:
+        print("  Token (pakai untuk CLI HP):")
+        for t in cfg["tokens"]:
+            print(f"    - {t['name']}: {t['token']}")
+    else:
+        print("  Belum ada token. Buat di dashboard (tab Token).")
     print("-" * 58)
     print("  Ctrl+C untuk berhenti.\n")
     try:
