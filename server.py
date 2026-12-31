@@ -282,6 +282,38 @@ def fallback_provider(cfg, exclude=None):
     return None
 
 
+_pool_cooldown = {}  # provider name -> epoch seconds until this pool is worth trying again
+
+
+def _pool_available(name):
+    return time.time() >= _pool_cooldown.get(name, 0)
+
+
+def _note_pool_cooldown(name, retry_after):
+    """Remember a pool refusal for retry-after seconds (min 60s) so we don't hammer it."""
+    wait = int(retry_after or 0)
+    if wait <= 0:
+        wait = 60
+    _pool_cooldown[name] = time.time() + wait
+    dlog("pool", f"{name} refused; cooling down {wait}s (next try at {datetime.fromtimestamp(_pool_cooldown[name], timezone.utc).strftime('%H:%M:%SZ')})", "WARN")
+
+
+def active_provider(cfg):
+    """Primary free pool unless it told us to wait (Retry-After); then the fallback pool."""
+    p = default_provider(cfg)
+    if not p:
+        return None
+    if p.get("fallback"):
+        return p
+    if _pool_available(p.get("name")):
+        return p
+    fb = fallback_provider(cfg, exclude=p)
+    if fb:
+        dlog("pool", f"primary {p.get('name')} still cooling down -> using {fb['name']} directly")
+        return fb
+    return p
+
+
 def default_provider(cfg):
     name = cfg["settings"].get("defaultProvider")
     p = find_provider(cfg, name)
@@ -540,9 +572,14 @@ def pool_status(cfg):
     out = []
     for p in cfg.get("providers", []):
         entry = {"name": p.get("name"), "baseUrl": p.get("baseUrl"), "models": p.get("models", []),
-                 "fallback": bool(p.get("fallback")), "usesWarp": bool(_provider_uses_warp(p)), "live": None}
+                 "fallback": bool(p.get("fallback")), "usesWarp": bool(_provider_uses_warp(p)), "live": None,
+                 "coolingDown": not _pool_available(p.get("name")),
+                 "cooldownEndsAt": (datetime.fromtimestamp(_pool_cooldown[p.get("name")], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                    if p.get("name") in _pool_cooldown and not _pool_available(p.get("name")) else "")}
         if not p.get("fallback") or (cfg.get("settings", {}).get("poolProbe", True)):
             entry["live"] = _probe_pool(p)
+            if entry["live"].get("status") == 429:
+                _note_pool_cooldown(p.get("name"), entry["live"].get("retryAfter"))
         out.append(entry)
     return {"pools": out, "primary": (default_provider(cfg) or {}).get("name"),
             "fallback": (fallback_provider(cfg) or {}).get("name"), "checkedAt": now_iso()}
@@ -1046,6 +1083,14 @@ def call_provider(provider, body, timeout=None):
         raise RuntimeError("curl not found. Run: pkg install curl")
     except subprocess.TimeoutExpired:
         raise RuntimeError("request provider timeout")
+    # Tunnel timed out without any response: try direct once (the tunnel is only an optimisation)
+    if warp_proxy and (r.returncode == 28 or (r.stdout or b"") == b""):
+        dlog("provider", f"via tunnel gave no response (rc={r.returncode}); retrying direct once", "WARN")
+        direct = [c for c in cmd if c != "-x" and c != warp_proxy and c != "-6"]
+        try:
+            r = subprocess.run(direct, capture_output=True, timeout=to + 20, env=_curl_env())
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("request provider timeout")
 
     raw = (r.stdout or b"").decode("utf-8", "replace")
     status = 0
@@ -1068,6 +1113,8 @@ def call_provider(provider, body, timeout=None):
     if _rm:
         _ra = int(_rm.group(1))
     _last_retry_after = _ra
+    if status == 429:
+        _note_pool_cooldown(provider.get("name", "?"), _ra)
     _xmodel = ""
     _xm = re.search(r"(?im)^x-kilo-resolved-model:\s*([^\r\n]+)", header_txt)
     if _xm:
@@ -1082,7 +1129,7 @@ def proxy_chat(handler, body):
     cfg = load_config()
     provider = find_provider(cfg, body.get("provider")) if body.get("provider") else None
     if not provider:
-        provider = default_provider(cfg)
+        provider = active_provider(cfg)
     if not provider:
         handler.send_json({"error": {"message": "No provider configured."}}, status=500)
         return
@@ -1408,7 +1455,7 @@ def handle_responses(handler, body, token_name):
     cfg = load_config()
     provider = find_provider(cfg, body.get("provider")) if body.get("provider") else None
     if not provider:
-        provider = default_provider(cfg)
+        provider = active_provider(cfg)
     if not provider:
         handler.send_json({"error": {"message": "No provider configured."}}, status=500)
         return
@@ -1660,8 +1707,11 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     retried = False
     _switched = False
     _tries = 0
+    _direct_try = False
     while True:
         warp_proxy = get_warp_proxy() if _provider_uses_warp(provider) else ""
+        if _direct_try:
+            warp_proxy = ""
         cmd = _curl_prefix() + ["-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
                "--connect-timeout", "15", "--max-time", str(to + 10),
@@ -1720,6 +1770,15 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
             except Exception:
                 pass
             dlog("provider", f"stream connect failed status=0 cmd={cmd[:3]} stderr={_err!r}", "WARN")
+        if status == 0 and not _direct_try and warp_proxy:
+            # the tunnel timed out or died before any response: try direct once before rotating
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            _direct_try = True
+            dlog("chat", "stream via tunnel gave no response; retrying direct once", "WARN")
+            continue
         if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
             try:
                 proc.kill()
@@ -1749,6 +1808,8 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                 _ra = int(_rm.group(1))
             _is_free_limit = detect_limit_error(status, data.decode("utf-8", "replace"))
             dlog("provider", f"stream provider refused status={status} retryAfter={_ra}s provider={provider['name']}", "WARN")
+            if status == 429:
+                _note_pool_cooldown(provider.get("name", "?"), _ra)
             if _is_free_limit:
                 fb = fallback_provider(cfg, exclude=provider)
                 if fb and not _switched:
@@ -2035,6 +2096,7 @@ async function doPools(){
       const d=document.createElement("div");d.className="item";d.style.cssText="background:#0f1524;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px";
       const tag=p.fallback?"fallback":"primary";
       let txt=`<b>${p.name}</b> <span class="muted small">(${tag})</span><br>`;
+      if(p.coolingDown){txt+=`<span class="muted small"> (cooling down until ${new Date(p.cooldownEndsAt).toLocaleTimeString()})</span><br>`;}
       if(live.status===undefined){txt+=`<span class="muted small">not probed</span>`;}
       else if(ok){txt+=`<span style="color:var(--ok)">● OK ${live.ms}ms</span> <span class="muted small">model: ${(live.resolvedModel||p.models[0]||"").slice(0,60)}</span>`;}
       else{txt+=`<span style="color:var(--err)">● ${live.error||"failed"}</span>`;if(live.retryAfter){txt+=` <span class="muted small">(reset in ${Math.round(live.retryAfter/60)} min)</span>`;}}
