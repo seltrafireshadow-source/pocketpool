@@ -982,6 +982,37 @@ def _provider_uses_warp(provider):
     return "opencode.ai" in (provider.get("baseUrl") or "").lower()
 
 
+def _split_http_blocks(raw):
+    """Return (headers_text, body_text) from `curl -D -` output.
+
+    Handles LF or CRLF, a proxy CONNECT prelude and 1xx interim blocks.
+    """
+    blocks = []
+    rest = raw
+    while True:
+        i = rest.find("\r\n\r\n")
+        j = rest.find("\n\n")
+        if i == -1 and j == -1:
+            break
+        if i != -1 and (j == -1 or i < j):
+            block, rest = rest[:i], rest[i + 4:]
+        else:
+            block, rest = rest[:j], rest[j + 2:]
+        first = block.split("\n", 1)[0].strip()
+        if not first.startswith("HTTP/"):
+            # not a header block: put it back and stop
+            rest = block + "\n\n" + rest
+            break
+        if "Connection established" in first:
+            continue  # proxy CONNECT prelude
+        parts = first.split()
+        if len(parts) >= 2 and parts[1].isdigit() and 100 <= int(parts[1]) < 200:
+            continue  # interim response
+        blocks.append(block)
+        break
+    return ("\n".join(blocks), rest) if blocks else ("", rest)
+
+
 def call_provider(provider, body, timeout=None):
     """Call a provider through curl; returns (status, content_type, body_bytes)."""
     global _last_retry_after
@@ -1025,16 +1056,9 @@ def call_provider(provider, body, timeout=None):
     if status == 0:
         _err = (r.stderr or b"").decode("utf-8", "replace").strip()[-200:]
         dlog("provider", f"curl failed rc={r.returncode} cmd={cmd[:3]} stderr={_err!r} stdout={raw[:80]!r}", "WARN")
-    # split headers & body (-D - prints headers before body)
-    sep = raw.find("\r\n\r\n")
-    if sep != -1:
-        header_txt, body_txt = raw[:sep], raw[sep + 4:]
-    else:
-        sep2 = raw.find("\n\n")
-        if sep2 != -1:
-            header_txt, body_txt = raw[:sep2], raw[sep2 + 2:]
-        else:
-            header_txt, body_txt = "", raw
+    # split headers & body (-D - prints headers before body). Tolerate CRLF/LF,
+    # proxy CONNECT preludes and repeated header blocks.
+    header_txt, body_txt = _split_http_blocks(raw)
     ctype = "application/json"
     cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", header_txt)
     if cm:
