@@ -965,10 +965,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/probe":
             cfg = load_config()
             st = load_egress_state()
+            log = ""
+            try:
+                lp = egress_data_dir(cfg) / "wireproxy.log"
+                if lp.exists():
+                    log = " | ".join(lp.read_text(errors="replace").strip().splitlines()[-3:])
+            except Exception:
+                pass
             return self.send_json({"backend": cfg["egress"].get("backend"), "ip": probe_exit_ip(),
                                    "storedExitIp": st.get("currentExitIp"), "wireproxyRunning": bool(get_warp_proxy()),
                                    "wgcfFound": bool(resolve_bin(cfg["egress"].get("wgcfBin") or "wgcf")),
-                                   "wireproxyFound": bool(resolve_bin(cfg["egress"].get("wireproxyBin") or "wireproxy"))})
+                                   "wireproxyFound": bool(resolve_bin(cfg["egress"].get("wireproxyBin") or "wireproxy")),
+                                   "wireproxyLog": log})
         if path == "/v1/models":
             cfg = load_config()
             models = []
