@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#  LarpCode Web (OpenCode Free) — jalankan server
+#  Termux AI Lite — jalankan server
 #  Jalankan:  bash start.sh
 #  Lalu buka: http://localhost:8080
 # ============================================================

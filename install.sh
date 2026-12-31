@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#  LarpCode Web (OpenCode Free) — one-time setup for Termux
+#  Termux AI Lite — one-time setup for Termux
 #  Pasang Python + wgcf + wireproxy (WARP) sekali saja.
 #  Jalankan:  bash install.sh
 # ============================================================

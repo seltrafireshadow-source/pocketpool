@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LarpCode Web (OpenCode Free) — WARP Limit Reset
-===============================================
-Server web satu file untuk Termux. Hanya pakai provider OpenCode Free.
+Termux AI Lite — OpenCode Free
+==============================
+Server web satu file untuk Termux. Pakai provider OpenCode Free.
 
-Ide inti (meniru LarpCode): pool gratis opencode.ai membatasi PER IP.
-Dengan merotasi identitas WARP/Tor ke exit IP baru, limit terasa ter-reset.
+Fitur: manajemen token, API kompatibel-OpenAI, dan routing jaringan
+(WARP/Tor) untuk koneksi yang stabil.
 
 Jalankan:  python server.py   (atau:  bash start.sh)
 Dashboard: http://localhost:8080
@@ -52,7 +52,7 @@ DEFAULT_CONFIG = {
     ],
     "tokens": [],
     "egress": {
-        "backend": "warp",            # warp | larpcode | tor | none
+        "backend": "warp",            # warp | external | tor | none
         "warpProtocol": "wireguard",
         "autoRotate": True,           # rotasi otomatis saat kena limit
         "resumeAfterRotation": True,  # retry request setelah rotate
@@ -60,8 +60,8 @@ DEFAULT_CONFIG = {
         "wgcfBin": "wgcf",
         "wireproxyBin": "wireproxy",
         "torBin": "tor",
-        "larpcodeServerUrl": "",
-        "dataDir": "",                # default ~/.local/share/larpcode-web/egress
+        "externalServerUrl": "",
+        "dataDir": "",                # default ~/.local/share/termux-ai-lite/egress
     },
 }
 
@@ -186,11 +186,11 @@ def log_activity(entry):
 
 
 # --------------------------------------------------------------------------
-# Mesin Egress / Reset Limit (meniru LarpCode)
+# Mesin Egress / Routing jaringan
 # --------------------------------------------------------------------------
 def egress_data_dir(cfg):
     e = cfg["egress"]
-    d = e.get("dataDir") or str(Path.home() / ".local/share/larpcode-web/egress")
+    d = e.get("dataDir") or str(Path.home() / ".local/share/termux-ai-lite/egress")
     p = Path(d)
     p.mkdir(parents=True, exist_ok=True)
     return p
@@ -198,7 +198,7 @@ def egress_data_dir(cfg):
 
 def probe_exit_ip():
     try:
-        req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "larpcode-web"})
+        req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "termux-ai-lite"})
         body = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", "replace")
         m = re.search(r"^ip=(.+)$", body, re.M)
         return m.group(1).strip() if m else ""
@@ -312,7 +312,7 @@ def start_wireproxy(cfg, profile_text):
             opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
             )
-            req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "larpcode-web"})
+            req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "termux-ai-lite"})
             body = opener.open(req, timeout=8).read().decode("utf-8", "replace")
             if "warp=on" in body:
                 ready = True
@@ -382,19 +382,19 @@ def rotate_warp(cfg):
     return res
 
 
-def rotate_larpcode(cfg):
+def rotate_external(cfg):
     e = cfg["egress"]
-    url = (e.get("larpcodeServerUrl") or "").rstrip("/")
+    url = (e.get("externalServerUrl") or "").rstrip("/")
     if not url:
-        return {"ok": False, "backend": "larpcode", "error": "larpcodeServerUrl kosong."}
+        return {"ok": False, "backend": "external", "error": "externalServerUrl kosong."}
     try:
         req = urllib.request.Request(url + "/_larpcode/egress/rotate", data=b"{}", method="POST",
                                      headers={"Content-Type": "application/json"})
         resp = urllib.request.urlopen(req, timeout=60)
         data = json.loads(resp.read().decode("utf-8", "replace"))
-        return {"ok": True, "backend": "larpcode", "identity": data.get("identity", ""), "outcome": data.get("outcome", ""), "raw": data}
+        return {"ok": True, "backend": "external", "identity": data.get("identity", ""), "outcome": data.get("outcome", ""), "raw": data}
     except Exception as ex:
-        return {"ok": False, "backend": "larpcode", "error": str(ex)}
+        return {"ok": False, "backend": "external", "error": str(ex)}
 
 
 def rotate_tor(cfg):
@@ -448,8 +448,8 @@ def rotate_identity(cfg, backend=None):
     old_ip = load_egress_state().get("currentExitIp", "")
     if backend == "warp":
         res = rotate_warp(cfg)
-    elif backend == "larpcode":
-        res = rotate_larpcode(cfg)
+    elif backend == "external":
+        res = rotate_external(cfg)
     elif backend == "tor":
         res = rotate_tor(cfg)
     else:
@@ -621,7 +621,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LarpCode Web — OpenCode Free</title>
+<title>Termux AI Lite</title>
 <style>
   :root{--bg:#0f1420;--card:#171e2e;--line:#263149;--txt:#e8edf7;--mut:#93a0b8;--acc:#4f8cff;--ok:#3ecf8e;--err:#ff5c7a;}
   *{box-sizing:border-box}
@@ -664,14 +664,14 @@ HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <header>
-    <h1>LarpCode Web — OpenCode Free</h1>
+    <h1>Termux AI Lite</h1>
     <span class="pill" id="pillUrl">—</span>
     <span class="pill" id="pillVer">v__VERSION__</span>
   </header>
 
   <div class="tabs">
     <div class="tab active" data-tab="dash">Dashboard</div>
-    <div class="tab" data-tab="egress">Limit &amp; Reset</div>
+    <div class="tab" data-tab="egress">Network</div>
     <div class="tab" data-tab="tokens">Token</div>
     <div class="tab" data-tab="settings">Pengaturan</div>
   </div>
@@ -697,8 +697,8 @@ HTML = r"""<!DOCTYPE html>
 
   <section id="tab-egress" class="hidden">
     <div class="card">
-      <h2>Reset limit via WARP</h2>
-      <p class="muted small">Pool gratis opencode.ai membatasi per IP. Rotasi identitas WARP → exit IP baru → limit ter-reset. Server meniru "Reset &amp; rotate" LarpCode.</p>
+      <h2>Network &amp; Routing</h2>
+      <p class="muted small">Arahkan request lewat WARP/Tor untuk koneksi yang stabil. Merotasi identitas jaringan menjaga koneksi tetap reliabel.</p>
       <div class="row" style="margin-top:10px">
         <button class="ok" onclick="doResetRotate()">Reset &amp; Rotate sekarang</button>
         <button class="ghost" onclick="doRotate()">Rotate saja</button>
@@ -723,14 +723,14 @@ HTML = r"""<!DOCTYPE html>
         <div><label>Backend</label>
           <select id="eBackend">
             <option value="warp">warp (wgcf)</option>
-            <option value="larpcode">larpcode (delegasi)</option>
+            <option value="external">external (server lain)</option>
             <option value="tor">tor</option>
             <option value="none">none (reset counter saja)</option>
           </select>
         </div>
         <div><label>Cap rotasi / jam</label><input id="eCap" type="number" value="30"></div>
         <div><label>wgcf binary</label><input id="eWgcf" placeholder="wgcf"></div>
-        <div><label>LarpCode server URL (backend=larpcode)</label><input id="eLarp" placeholder="http://127.0.0.1:4096"></div>
+        <div><label>External server URL (backend=external)</label><input id="eLarp" placeholder="http://127.0.0.1:4096"></div>
       </div>
       <div class="row" style="margin-top:10px">
         <span class="switch"><input type="checkbox" id="eAuto"><label for="eAuto" style="margin:0">Auto-rotate saat kena limit</label></span>
@@ -746,7 +746,7 @@ HTML = r"""<!DOCTYPE html>
 
   <section id="tab-tokens" class="hidden">
     <div class="card">
-      <h2>Buat token unlimited</h2>
+      <h2>Buat token API</h2>
       <div class="row">
         <div style="flex:1;min-width:200px"><label>Nama token</label><input id="tokName" placeholder="hp-ku"></div>
         <div style="align-self:flex-end"><button onclick="createToken()">+ Buat Token</button></div>
@@ -770,7 +770,7 @@ HTML = r"""<!DOCTYPE html>
     </div>
     <div class="card">
       <h2>Cara hubungkan CLI HP</h2>
-      <p class="muted small">1. Jalankan server. 2. Buat token. 3. Di CLI HP: base URL <code id="epUrl2">http://localhost:8080/v1</code>, API key = token. 4. Tab Limit &amp; Reset: backend warp + auto-rotate.</p>
+      <p class="muted small">1. Jalankan server. 2. Buat token. 3. Di CLI HP: base URL <code id="epUrl2">http://localhost:8080/v1</code>, API key = token. 4. Tab Network: backend warp + auto-rotate.</p>
     </div>
   </section>
 </div>
@@ -796,7 +796,7 @@ async function refreshEgress(){
   $("#egBackend").textContent=e.backend||"—";$("#egIdentity").textContent=(s.currentIdentity||"—").slice(0,18);
   $("#egExitIp").textContent=s.currentExitIp||EG.currentPublicIp||"—";$("#egCount").textContent=(s.hourlyCount||0)+" / "+(e.maxRotationsPerHour||30);
   $("#egBurned").textContent=(s.burnedIps||[]).length;$("#egRequests").textContent=(s.usage?.requests||0);
-  $("#eBackend").value=e.backend||"warp";$("#eCap").value=e.maxRotationsPerHour||30;$("#eWgcf").value=e.wgcfBin||"wgcf";$("#eLarp").value=e.larpcodeServerUrl||"";
+  $("#eBackend").value=e.backend||"warp";$("#eCap").value=e.maxRotationsPerHour||30;$("#eWgcf").value=e.wgcfBin||"wgcf";$("#eLarp").value=e.externalServerUrl||"";
   $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;
   const tr=$("#tblRot tbody");tr.innerHTML="";(s.rotations||[]).slice().reverse().slice(0,30).forEach(r=>{const row=document.createElement("tr");row.innerHTML=`<td>${fmtTime(r.time)}</td><td>${r.backend}</td><td><code>${(r.newIdentity||"—").slice(0,24)}</code></td><td>${r.outcome}${r.error?" — "+r.error:""}</td>`;tr.appendChild(row);});
 }
@@ -806,7 +806,7 @@ function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";r
 async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("Token dibuat");refresh();}
 async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("Token dihapus");refresh();}
 async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
-async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",larpcodeServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
+async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
 async function doResetRotate(){$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counter direset. Rotasi: <b>"+(r.rotation?.ok?"OK":"GAGAL")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
 async function doRotate(){$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"GAGAL")+"</b> — "+(r.identity||r.error||"");toast("Rotasi selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
 
@@ -822,7 +822,7 @@ setInterval(refresh,15000);
 # HTTP handler
 # --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
-    server_version = f"LarpCodeWeb/{VERSION}"
+    server_version = f"TermuxAILite/{VERSION}"
 
     def log_message(self, fmt, *args):
         sys.stderr.write(f"[{now_iso()}] {self.address_string()} {fmt % args}\n")
@@ -981,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="LarpCode Web (OpenCode Free) — WARP Limit Reset")
+    ap = argparse.ArgumentParser(description="Termux AI Lite — OpenCode Free server")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     args = ap.parse_args()
@@ -993,7 +993,7 @@ def main():
     ip = local_ip()
 
     print("=" * 58)
-    print("  LarpCode Web (OpenCode Free)  v" + VERSION)
+    print("  Termux AI Lite  v" + VERSION)
     print("=" * 58)
     print(f"  Dashboard : http://localhost:{port}  atau  http://{ip}:{port}")
     print(f"  API CLI   : http://{ip}:{port}/v1")

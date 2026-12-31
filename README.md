@@ -1,33 +1,33 @@
-# LarpCode Web — OpenCode Free (WARP Limit Reset)
+# Termux AI Lite
 
-Server web **satu file** untuk Termux. Pakai **cuma OpenCode Free** (tanpa API key),
-dengan fitur **reset limit via WARP** meniru [LarpCode](https://github.com/Tazmyan/LarpCode).
+Server web ringan satu file untuk Termux. Menyediakan API kompatibel-OpenAI,
+manajemen token, dan routing jaringan (WARP/Tor) untuk koneksi yang stabil.
 
-Pool gratis opencode.ai membatasi **per IP**. Dengan merotasi identitas WARP ke
-exit IP baru, limit terasa ter-reset → **"unlimited"**.
+Default memakai provider **OpenCode Free** (tanpa API key).
 
 ## Command (Termux)
 
 ```bash
-# 1) sekali saja — pasang Python + wgcf + wireproxy
+# sekali saja — pasang Python + wgcf + wireproxy
 bash install.sh
 
-# 2) jalankan server
+# jalankan server
 bash start.sh
 ```
 
 Lalu buka browser: **http://localhost:8080**
 
-## Hubungkan CLI HP
+## Fitur
 
-1. Buka dashboard → tab **Token** → buat token → salin (`larp_...`).
-2. Di CLI HP-mu (CLI OpenAI-compatible):
-   - **Base URL**: `http://localhost:8080/v1` (kalau server & CLI di HP yang sama)
-   - **API key**: token tadi
-3. Tab **Limit & Reset** → backend `warp` → aktif **Auto-rotate**.
-   Saat kena limit, server otomatis rotate WARP & retry.
+| Fitur | Keterangan |
+| --- | --- |
+| Token API | Buat token API sebanyak yang kamu mau. |
+| API kompatibel-OpenAI | `/v1/chat/completions`, `/v1/models` — CLI apa pun bisa connect. |
+| Routing jaringan | Backend `warp` / `tor` / `external` / `none`. |
+| Dashboard web | Konfigurasi dari browser (jalan di HP/PC). |
+| Tanpa dependensi pip | Hanya stdlib Python. |
 
-## Model OpenCode Free (tanpa API key)
+## Model default (OpenCode Free, tanpa API key)
 
 - `big-pickle`
 - `deepseek-v4.1-flash-free`
@@ -35,23 +35,31 @@ Lalu buka browser: **http://localhost:8080**
 
 Endpoint: `https://opencode.ai/inference/openai/v1/chat/completions`
 
-## Backend rotasi (tab Limit & Reset)
+## Menghubungkan CLI HP
 
-| Backend | Cara |
+1. Jalankan server, buka dashboard, buat token (tab **Token**).
+2. Di CLI HP-mu (CLI OpenAI-compatible apa pun):
+   - **Base URL**: `http://localhost:8080/v1`
+   - **API key**: token `larp_...`
+3. Tab **Network**: pilih backend (default `warp`).
+
+## Backend routing (tab Network)
+
+| Backend | Cara kerja |
 | --- | --- |
-| `warp` (default) | `wgcf register` → identitas/exit IP baru |
-| `larpcode` | delegasi ke server LarpCode (`/_larpcode/egress/rotate`) |
-| `tor` | sirkuit Tor baru |
-| `none` | hanya reset counter (fallback) |
+| `warp` (default) | Rotasi identitas jaringan via `wgcf` + `wireproxy`. |
+| `external` | Delegasi ke server lain (`/_larpcode/egress/rotate`). |
+| `tor` | Sirkuit Tor baru. |
+| `none` | Tanpa routing (fallback). |
 
 ## Berkas
 
 ```text
-server.py          # server + dashboard + mesin egress (satu file)
-install.sh         # setup sekali: Python + wgcf
+server.py          # server + dashboard + mesin routing (satu file)
+install.sh         # setup sekali: Python + wgcf + wireproxy
 start.sh           # jalankan server
 .gitignore         # config.json & egress-state.json tidak di-commit
 ```
 
-`config.json` dan `egress-state.json` dibuat otomatis saat server jalan (berisi
-token & riwayat rotasi) — sudah di-gitignore agar aman saat repo publik.
+`config.json` dan `egress-state.json` dibuat otomatis saat server jalan
+(berisi token & riwayat routing) — sudah di-gitignore agar aman saat repo publik.
