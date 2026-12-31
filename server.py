@@ -1810,16 +1810,27 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                     break
             return b"".join(lines)
 
-        head = _read_block()
-        _first = head.splitlines()[0] if head.splitlines() else b""
-        if b"Connection established" in _first or _first.startswith(b"HTTP/1.1 1") or _first.startswith(b"HTTP/1.0 1"):
-            _head2 = _read_block()
-            if _head2:
-                head = _head2
+        # Read header blocks until a final status: skip proxy CONNECT preludes and
+        # interim 1xx responses (Vercel/Cloudflare often send 103 Early Hints before 200).
+        head = b""
         status, ctype = 0, "text/event-stream"
-        _m = re.search(rb"HTTP/\S+ (\d+)", head)
-        if _m:
-            status = int(_m.group(1))
+        for _guard in range(8):
+            block = _read_block()
+            if not block:
+                break
+            first = block.splitlines()[0] if block.splitlines() else b""
+            if b"Connection established" in first:
+                continue
+            m = re.search(rb"HTTP/\S+ (\d+)", first)
+            if not m:
+                head = block
+                break
+            code = int(m.group(1))
+            if 100 <= code < 200:
+                continue
+            head = block
+            status = code
+            break
         _cm = re.search(rb"(?im)^content-type:\s*([^\r\n]+)", head)
         if _cm:
             ctype = _cm.group(1).decode(errors="replace").strip().split(";")[0]
