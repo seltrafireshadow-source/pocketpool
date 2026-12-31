@@ -1,77 +1,90 @@
 # PocketPool
 
-**Unlimited AI pool in your pocket.** Server web ringan satu file untuk Termux/Android
-yang mengambil hanya fitur "unlimited limit pool" — tanpa fitur CLI lainnya.
+**Unlimited AI pool for your phone (Termux / Android).**
 
-Menyediakan API kompatibel-OpenAI, manajemen API Key, dan routing jaringan (WARP/Tor).
+PocketPool is not LarpCode — it's a lightweight version for phones / Android that only
+has the unlimited-pool feature.
 
-Default memakai provider **OpenCode Free** (tanpa API key).
+## What you get
 
-> Inspirasi: [LarpCode](https://github.com/Tazmyan/LarpCode). PocketPool **bukan** LarpCode —
-> ini versi ringkas khusus HP/Android yang hanya mengambil fitur unlimited pool.
+- **OpenAI-compatible API** (`/v1`) that any CLI / agent can call.
+- **API Key management** — create, copy, revoke.
+- **Network routing** (WARP / Tor) to keep connections stable and unlimited.
+- **Auto-update** (`git pull`) — you never re-download.
+- **100% local** — your keys and settings stay on your device.
 
-## Command (Termux)
+## Install from scratch (Termux)
 
+**Step 1 — Install Termux.** Install **Termux** from **F-Droid** (recommended) or the Play Store, then open it.
+
+**Step 2 — Update packages.**
 ```bash
-# sekali saja — pasang Python + wgcf + wireproxy
-bash install.sh
+pkg update -y
+pkg upgrade -y
+```
 
-# jalankan server
+**Step 3 — Install tools.**
+```bash
+pkg install -y python git curl
+```
+
+**Step 4 — Get PocketPool.**
+```bash
+git clone https://github.com/seltrafireshadow-source/pocketpool.git
+cd pocketpool
+```
+
+**Step 5 — Install dependencies** (python + wgcf + wireproxy):
+```bash
+bash install.sh
+```
+
+**Step 6 — Run the server.**
+```bash
 bash start.sh
 ```
 
-Lalu buka browser: **http://localhost:8080**
+**Step 7 — Open it.** In your browser go to: **http://localhost:8080**
 
-## Fitur
+## Run it again later (after Termux was closed)
 
-| Fitur | Keterangan |
-| --- | --- |
-| Token API | Buat token API sebanyak yang kamu mau. |
-| API kompatibel-OpenAI | `/v1/chat/completions`, `/v1/models` — CLI apa pun bisa connect. |
-| Routing jaringan | Backend `warp` / `tor` / `external` / `none`. |
-| Dashboard web | Konfigurasi dari browser (jalan di HP/PC). |
-| Tanpa dependensi pip | Hanya stdlib Python. |
+The server stops when Termux closes. To use it again after a while:
 
-## Model default (OpenCode Free, tanpa API key)
+1. Open **Termux**.
+2. `cd pocketpool`  (the folder where you cloned it).
+3. `bash start.sh`
+4. Open **http://localhost:8080**.
 
-- `big-pickle`
-- `deepseek-v4.1-flash-free`
-- `beam-free`
+That's it — your API Keys and settings are saved, so nothing is lost.
 
-Endpoint: `https://opencode.ai/inference/openai/v1/chat/completions`
+### Optional: auto-start on boot (Termux:Boot)
 
-## Menghubungkan CLI HP
+Install **Termux:Boot** from F-Droid, then create the file `~/.termux/boot/start-pocketpool`:
+```bash
+#!/data/data/com.termux/files/usr/bin/bash
+cd ~/pocketpool && bash start.sh
+```
+Make it executable: `chmod +x ~/.termux/boot/start-pocketpool`. Now it starts by itself on boot.
 
-1. Jalankan server, buka dashboard, buat token (tab **Token**).
-2. Di CLI HP-mu (CLI OpenAI-compatible apa pun):
-   - **Base URL**: `http://localhost:8080/v1`
-   - **API key**: token `tal_...`
-3. Tab **Network**: pilih backend (default `warp`).
+## Connect your phone CLI / agent
 
-## Backend routing (tab Network)
-
-| Backend | Cara kerja |
-| --- | --- |
-| `warp` (default) | Rotasi identitas jaringan via `wgcf` + `wireproxy`. |
-| `external` | Delegasi ke server lain (`/_egress/rotate`). |
-| `tor` | Sirkuit Tor baru. |
-| `none` | Tanpa routing (fallback). |
+- **Base URL:** `http://localhost:8080/v1` (or `http://<display-name-or-ip>:8080/v1`).
+- **API key:** the key you create in the dashboard (tab **API Keys**).
 
 ## Update
 
-Tidak perlu download ulang. Server sudah disiapkan mekanisme update:
+- Button **Update now** (tab Settings) runs `git pull`.
+- **Auto-update on start** (toggle in Settings) pulls updates each time the server starts.
+- You never need to download again.
 
-- Tombol **Perbarui sekarang** (tab Pengaturan) → menjalankan `git pull`.
-- **Auto-update** saat server start (bisa dimatikan di Pengaturan).
-
-## Berkas
+## Files
 
 ```text
-server.py          # server + dashboard + mesin routing (satu file)
-install.sh         # setup sekali: Python + wgcf + wireproxy
-start.sh           # jalankan server
-.gitignore         # config.json & egress-state.json tidak di-commit
+server.py          # server + dashboard + routing engine (single file)
+install.sh         # one-time setup: python + wgcf + wireproxy
+start.sh           # run the server
+.gitignore         # config.json & egress-state.json are not committed
 ```
 
-`config.json` dan `egress-state.json` dibuat otomatis saat server jalan
-(berisi token & riwayat routing) — sudah di-gitignore agar aman saat repo publik.
+`config.json` and `egress-state.json` are created automatically (API Keys & routing
+history) and are git-ignored so the public repo stays clean.
