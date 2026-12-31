@@ -1135,11 +1135,10 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     retried = False
     while True:
         warp_proxy = get_warp_proxy()
-        hfile = egress_data_dir(cfg) / f"headers.{secrets.token_hex(4)}.txt"
         cmd = ["curl", "-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
                "--connect-timeout", "15", "--max-time", str(to + 10),
-               "-D", str(hfile), "-d", payload]
+               "-D", "-", "-d", payload]
         if auth:
             cmd += ["-H", "Authorization: " + auth]
         if warp_proxy:
@@ -1150,41 +1149,34 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         except FileNotFoundError:
             handler.send_json({"error": {"message": "curl not found. Run: pkg install curl"}}, status=502)
             return
-        # wait until the headers file is written and stable
-        # (via an HTTP proxy it contains a CONNECT prelude block + the real block)
-        _last_size, _stable = -1, 0
-        for _ in range(250):
-            try:
-                sz = hfile.stat().st_size if hfile.exists() else 0
-            except Exception:
-                sz = 0
-            if sz > 0 and sz == _last_size:
-                _stable += 1
-                if _stable >= 3:
+        # Read response headers straight from curl's stdout pipe.
+        # Via an HTTP proxy the first block is the CONNECT prelude; skip it.
+        out = proc.stdout
+
+        def _read_block():
+            lines = []
+            while True:
+                ln = out.readline()
+                if not ln:
                     break
-            else:
-                _stable = 0
-                _last_size = sz
-            if proc.poll() is not None:
-                break
-            _t.sleep(0.1)
+                lines.append(ln)
+                if ln in (b"\r\n", b"\n"):
+                    break
+            return b"".join(lines)
+
+        head = _read_block()
+        _first = head.splitlines()[0] if head.splitlines() else b""
+        if b"Connection established" in _first or _first.startswith(b"HTTP/1.1 1") or _first.startswith(b"HTTP/1.0 1"):
+            _head2 = _read_block()
+            if _head2:
+                head = _head2
         status, ctype = 0, "text/event-stream"
-        try:
-            head = hfile.read_text(errors="replace")
-            blocks = [b for b in head.split("\r\n\r\n") if b.strip()]
-            last = blocks[-1] if blocks else ""
-            m = re.search(r"HTTP/\S+ (\d+)", last)
-            if m:
-                status = int(m.group(1))
-            cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", last)
-            if cm:
-                ctype = cm.group(1).strip().split(";")[0]
-        except Exception:
-            pass
-        try:
-            hfile.unlink()
-        except Exception:
-            pass
+        _m = re.search(rb"HTTP/\S+ (\d+)", head)
+        if _m:
+            status = int(_m.group(1))
+        _cm = re.search(rb"(?im)^content-type:\s*([^\r\n]+)", head)
+        if _cm:
+            ctype = _cm.group(1).decode(errors="replace").strip().split(";")[0]
         if status == 0 and not retried and cfg["egress"].get("backend") not in (None, "none"):
             retried = True
             try:
@@ -1235,12 +1227,15 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                               "provider": provider["name"], "status": status, "stream": True})
                 return
             out = proc.stdout
+            _total = 0
             while True:
                 chunk = out.read1(4096) if hasattr(out, "read1") else out.read(4096)
                 if not chunk:
                     break
+                _total += len(chunk)
                 handler.wfile.write(chunk)
                 handler.wfile.flush()
+            dlog("provider", f"stream relay done status={status} bytes={_total}")
         except (BrokenPipeError, ConnectionResetError):
             try:
                 proc.kill()
