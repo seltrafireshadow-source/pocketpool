@@ -92,11 +92,16 @@ def gen_token():
     return "tal_" + secrets.token_urlsafe(24)
 
 
+_transport_override = None
+_force_ipv6 = True
+_header_profile = "opencode"
 _curl_bin_cache = []
 
 
 def _curl_bin():
     """Prefer a curl-impersonate wrapper (browser TLS fingerprint) if installed."""
+    if _transport_override:
+        return _transport_override
     if _curl_bin_cache:
         return _curl_bin_cache[0]
     found = None
@@ -853,18 +858,20 @@ def call_provider(provider, body, timeout=None):
     cmd = [_curl_bin(), "-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "-H", "Accept: application/json",
-           "-H", "User-Agent: opencode/stable/2.3.0/cli",
-           "-H", "x-opencode-client: cli",
            "--connect-timeout", "15",
            "--max-time", str(to + 10),
            "-D", "-",
            "-w", "\n---LARPSTATUS:%{http_code}---",
            "-d", payload]
+    if _header_profile == "opencode":
+        cmd += ["-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli"]
     if provider.get("apiKey"):
         cmd += ["-H", "Authorization: Bearer " + provider["apiKey"]]
     warp_proxy = get_warp_proxy()
     if warp_proxy:
-        cmd += ["-x", warp_proxy, "-6"]
+        cmd += ["-x", warp_proxy]
+        if _force_ipv6:
+            cmd += ["-6"]
     dlog("provider", f"POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20)
@@ -1226,6 +1233,91 @@ def _watchdog_loop(cfg):
             dlog("watchdog", f"error: {ex}", "WARN")
 
 
+_selftest = {"running": False, "results": [], "best": None, "startedAt": ""}
+
+
+def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeout=20):
+    cmd = [binary, "-sS", "-X", "POST", url,
+           "-H", "Content-Type: application/json",
+           "--connect-timeout", "10", "--max-time", str(timeout),
+           "-w", "\n---ST:%{http_code}---", "-d", payload]
+    if headers_profile == "opencode":
+        cmd += ["-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli"]
+    if warp_proxy:
+        cmd += ["-x", warp_proxy]
+    if use_ipv6:
+        cmd += ["-6"]
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
+        raw = r.stdout or ""
+        status = 0
+        body = raw
+        m = re.search(r"---ST:(\d+)---", raw)
+        if m:
+            status = int(m.group(1))
+            body = raw[:m.start()]
+        err = (r.stderr or "").strip()[-160:]
+    except Exception as e:
+        status, body, err = 0, "", str(e)[:160]
+    return {"status": status, "ms": int((time.time() - t0) * 1000), "body": body.strip()[:160], "err": err}
+
+
+def run_selftest(cfg):
+    global _transport_override, _force_ipv6, _header_profile
+    if _selftest["running"]:
+        return
+    _selftest.update(running=True, results=[], best=None, startedAt=now_iso())
+    provider = default_provider(cfg)
+    if not provider:
+        _selftest["running"] = False
+        return
+    url = provider.get("baseUrl", "").rstrip("/") + "/chat/completions"
+    payload = json.dumps({"model": (provider.get("models") or ["big-pickle"])[0], "max_tokens": 8,
+                          "messages": [{"role": "user", "content": "Reply with OK"}]})
+    bins = []
+    for n in ("curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
+        p = resolve_bin(n)
+        if p and p not in bins:
+            bins.append(p)
+    combos = []
+    for route in ("warp", "direct"):
+        if route == "warp":
+            rotate_identity(cfg, "warp")
+            if not get_warp_proxy():
+                _selftest["results"].append({"combo": "warp", "status": 0, "ms": 0, "body": "", "err": "tunnel not up"})
+                continue
+        for b in bins:
+            hprofiles = ["opencode", "none"] if "impersonate" in b else ["opencode"]
+            for hp in hprofiles:
+                combos.append((route, b, hp, True))
+        if route == "direct" and bins:
+            combos.append(("direct", bins[-1], "opencode", False))
+    dlog("selftest", f"running {len(combos)} combos bins={bins}")
+    for (route, b, hp, v6) in combos:
+        if _selftest["best"]:
+            break
+        wp = get_warp_proxy() if route == "warp" else ""
+        res = _st_call(b, url, payload, wp, v6, hp)
+        entry = {"route": route, "binary": b, "headers": hp, "ipv6": v6, **res}
+        _selftest["results"].append(entry)
+        dlog("selftest", f"{route} {b.split('/')[-1]} hp={hp} v6={v6} -> {res['status']} {res['ms']}ms {res['body'][:60]!r} err={res['err'][:60]!r}")
+        if res["status"] == 200:
+            _selftest["best"] = entry
+            _transport_override = b
+            _force_ipv6 = v6
+            _header_profile = hp
+            _curl_bin_cache.clear()
+            cfg["egress"]["transportBinary"] = b
+            cfg["egress"]["forceIpv6"] = v6
+            cfg["egress"]["headerProfile"] = hp
+            with _lock:
+                save_config()
+            dlog("selftest", f"BEST applied: {entry}")
+    _selftest["running"] = False
+    dlog("selftest", f"done best={_selftest['best']}")
+
+
 def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     """Relay SSE incrementally (headers dumped to a temp file, body streamed)."""
     import time as _t
@@ -1243,13 +1335,16 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         warp_proxy = get_warp_proxy()
         cmd = [_curl_bin(), "-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
-               "-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli",
                "--connect-timeout", "15", "--max-time", str(to + 10),
                "-D", "-", "-d", payload]
+        if _header_profile == "opencode":
+            cmd += ["-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli"]
         if auth:
             cmd += ["-H", "Authorization: " + auth]
         if warp_proxy:
-            cmd += ["-x", warp_proxy, "-6"]
+            cmd += ["-x", warp_proxy]
+            if _force_ipv6:
+                cmd += ["-6"]
         dlog("provider", f"STREAM POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1501,6 +1596,12 @@ HTML = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Simpan egress</button></div>
     </div>
     <div class="card">
+      <h2>Connection self-test</h2>
+      <p class="muted small">Tries combinations of transport (curl / impersonate), route (warp/direct), IPv6 and client headers until one returns HTTP 200, then applies it automatically.</p>
+      <button onclick="doSelftest()">Run self-test</button>
+      <pre id="stPre" style="background:#0f1524;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11px;overflow:auto;max-height:300px;white-space:pre-wrap;margin-top:10px">No results yet.</pre>
+    </div>
+    <div class="card">
       <h2>Debug log</h2>
       <div class="row"><button class="ghost" onclick="doDebug()">Refresh debug</button><button class="danger" onclick="clearDebug()">Clear log</button></div>
       <pre id="dbgPre" style="background:#0f1524;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11px;overflow:auto;max-height:300px;white-space:pre-wrap;margin-top:10px">Press Refresh debug.</pre>
@@ -1590,6 +1691,7 @@ async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotat
 async function doResetRotate(){if(!confirm("Reset counters + rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counters reset. Rotation: <b>"+(r.rotation?.ok?"OK":"FAILED")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 async function doRotate(){if(!confirm("Rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"FAILED")+"</b> — "+(r.identity||r.error||"");toast("Rotation done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 
+async function doSelftest(){const pre=$("#stPre");pre.textContent="Starting self-test (takes 1-3 min)...";try{await api("/api/selftest?run=1");}catch(e){}const iv=setInterval(async()=>{try{const r=await api("/api/selftest");pre.textContent=JSON.stringify(r,null,1);if(!r.running)clearInterval(iv);}catch(e){}},5000);}
 async function doDebug(){$("#dbgPre").textContent="Loading...";try{const r=await api("/api/debug");$("#dbgPre").textContent=(r.log||[]).join("\n")||"(empty log)";}catch(e){$("#dbgPre").textContent="Failed: "+e.message;}}
 async function clearDebug(){if(!confirm("Clear debug log?"))return;await api("/api/debug/clear",{method:"POST",body:JSON.stringify({})});doDebug();}
 document.querySelectorAll(".tab").forEach(t=>{t.onclick=()=>{document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));t.classList.add("active");["dash","egress","tokens","settings"].forEach(n=>{$("#tab-"+n).classList.toggle("hidden",n!==t.dataset.tab);});};});
@@ -1680,6 +1782,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/egress/history":
             st = load_egress_state()
             return self.send_json({"rotations": st.get("rotations", []), "burnedIps": st.get("burnedIps", [])})
+        if path == "/api/selftest":
+            qs = parse_qs(urlparse(self.path).query)
+            if qs.get("run"):
+                threading.Thread(target=run_selftest, args=(load_config(),), daemon=True).start()
+                return self.send_json({"started": True})
+            return self.send_json(_selftest)
         if path == "/api/debug":
             cfg = load_config()
             diag = build_diagnostics(cfg)
@@ -1806,7 +1914,12 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config()
-    dlog("main", f"{BRAND} v{VERSION} backend={cfg['egress'].get('backend')} wgcf={resolve_bin(cfg['egress'].get('wgcfBin') or 'wgcf')} wireproxy={resolve_bin(cfg['egress'].get('wireproxyBin') or 'wireproxy')} dataDir={egress_data_dir(cfg)}")
+    global _transport_override, _force_ipv6, _header_profile
+    _tb = cfg["egress"].get("transportBinary") or ""
+    if _tb and os.path.exists(_tb):
+        _transport_override = _tb
+    _force_ipv6 = cfg["egress"].get("forceIpv6", True)
+    _header_profile = cfg["egress"].get("headerProfile", "opencode")
     if cfg["settings"].get("autoUpdate", True):
         u = update_project()
         if u.get("ok") and u.get("changed"):
