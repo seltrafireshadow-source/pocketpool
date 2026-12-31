@@ -1064,10 +1064,7 @@ def main():
         if u.get("ok") and u.get("changed"):
             print(f"  [update] {u['before']} -> {u['after']}")
     if cfg["egress"].get("backend", "warp") == "warp":
-        try:
-            rotate_identity(cfg, "warp")  # warm-up: bring the WARP tunnel up before the first request
-        except Exception:
-            pass
+        threading.Thread(target=lambda: rotate_identity(cfg, "warp"), daemon=True).start()  # warm-up WARP in background
     host = args.host or cfg["settings"].get("host", "0.0.0.0")
     port = args.port or cfg["settings"].get("port", 8080)
     httpd = ThreadingHTTPServer((host, port), Handler)
