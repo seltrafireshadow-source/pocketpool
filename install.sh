@@ -48,12 +48,13 @@ if command -v wireproxy >/dev/null 2>&1; then
 else
   URL="https://github.com/windtf/wireproxy/releases/latest/download/wireproxy_linux_${SUFFIX}.tar.gz"
   echo "      Downloading wireproxy (linux_${SUFFIX}) ..."
-  curl -L -o /tmp/wireproxy.tar.gz "$URL"
-  mkdir -p /tmp/wp_extract
-  tar -xzf /tmp/wireproxy.tar.gz -C /tmp/wp_extract
-  BIN=$(find /tmp/wp_extract -name wireproxy -type f | head -1)
+  curl -L -o wireproxy.tar.gz "$URL"
+  mkdir -p wp_extract
+  tar -xzf wireproxy.tar.gz -C wp_extract
+  BIN=$(find wp_extract -name wireproxy -type f | head -1)
   [ -n "$BIN" ] && mv "$BIN" "$HOME/.local/bin/wireproxy"
   chmod +x "$HOME/.local/bin/wireproxy"
+  rm -rf wireproxy.tar.gz wp_extract
   echo "      wireproxy -> ~/.local/bin/wireproxy"
 fi
 
