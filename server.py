@@ -93,6 +93,16 @@ def gen_id():
     return secrets.token_hex(6)
 
 
+def resolve_bin(name):
+    """Cari binary di PATH, fallback ke ~/.local/bin (Termux menaruh wgcf/wireproxy di situ)."""
+    import shutil
+    p = shutil.which(name)
+    if p:
+        return p
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", name)
+    return cand if os.path.exists(cand) else None
+
+
 def default_egress_state():
     return {
         "currentIdentity": "",
@@ -274,7 +284,9 @@ def stop_wireproxy():
 def start_wireproxy(cfg, profile_text):
     """Jalankan wireproxy dengan profil wgcf -> HTTP proxy lokal (exit IP WARP)."""
     e = cfg["egress"]
-    wireproxy_bin = e.get("wireproxyBin") or "wireproxy"
+    wireproxy_bin = resolve_bin(e.get("wireproxyBin") or "wireproxy")
+    if not wireproxy_bin:
+        return {"ok": False, "error": "wireproxy not found. Run: bash install.sh."}
     try:
         subprocess.run([wireproxy_bin, "--version"], capture_output=True, timeout=10)
     except FileNotFoundError:
@@ -338,7 +350,9 @@ def get_warp_proxy():
 
 def rotate_warp(cfg):
     e = cfg["egress"]
-    wgcf = e.get("wgcfBin") or "wgcf"
+    wgcf = resolve_bin(e.get("wgcfBin") or "wgcf")
+    if not wgcf:
+        return {"ok": False, "backend": "warp", "error": "wgcf not found. Run: bash install.sh (or add ~/.local/bin to PATH)."}
     data_dir = egress_data_dir(cfg)
     try:
         subprocess.run([wgcf, "--version"], capture_output=True, timeout=10)
@@ -951,7 +965,9 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_config()
             st = load_egress_state()
             return self.send_json({"backend": cfg["egress"].get("backend"), "ip": probe_exit_ip(),
-                                   "storedExitIp": st.get("currentExitIp"), "wireproxyRunning": bool(get_warp_proxy())})
+                                   "storedExitIp": st.get("currentExitIp"), "wireproxyRunning": bool(get_warp_proxy()),
+                                   "wgcfFound": bool(resolve_bin(cfg["egress"].get("wgcfBin") or "wgcf")),
+                                   "wireproxyFound": bool(resolve_bin(cfg["egress"].get("wireproxyBin") or "wireproxy"))})
         if path == "/v1/models":
             cfg = load_config()
             models = []
