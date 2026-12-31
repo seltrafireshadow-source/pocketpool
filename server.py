@@ -201,7 +201,7 @@ def log_activity(entry):
 # --------------------------------------------------------------------------
 def egress_data_dir(cfg):
     e = cfg["egress"]
-    d = e.get("dataDir") or str(Path.home() / ".local/share/termux-ai-lite/egress")
+    d = e.get("dataDir") or str(Path.home() / ".local/share/pocketpool/egress")
     p = Path(d)
     p.mkdir(parents=True, exist_ok=True)
     return p
