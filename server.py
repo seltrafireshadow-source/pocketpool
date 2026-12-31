@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 VERSION = "1.2.0"
+BRAND = "PocketPool"  # nama brand tetap, tidak diubah oleh pengguna
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 STATE_FILE = BASE_DIR / "egress-state.json"
@@ -40,6 +41,7 @@ DEFAULT_CONFIG = {
         "port": 8080,
         "defaultProvider": "OpenCode Free",
         "displayName": "",
+        "autoUpdate": True,
     },
     "providers": [
         {
@@ -613,6 +615,37 @@ def proxy_chat(handler, body):
 
 
 # --------------------------------------------------------------------------
+# Update (git pull) — tidak perlu download ulang
+# --------------------------------------------------------------------------
+def git_rev():
+    try:
+        return subprocess.run(
+            ["git", "-C", str(BASE_DIR), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+    except Exception:
+        return ""
+
+
+def update_project():
+    """Tarik update dari GitHub (git pull --ff-only). Tidak perlu download ulang."""
+    before = git_rev()
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(BASE_DIR), "pull", "--ff-only"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except Exception as e:
+        return {"ok": False, "error": str(e), "before": before, "after": before, "changed": False}
+    after = git_rev()
+    return {
+        "ok": r.returncode == 0,
+        "output": (r.stdout + r.stderr)[:500],
+        "before": before, "after": after, "changed": before != after,
+    }
+
+
+# --------------------------------------------------------------------------
 # HTML dashboard
 # --------------------------------------------------------------------------
 HTML = r"""<!DOCTYPE html>
@@ -769,6 +802,11 @@ HTML = r"""<!DOCTYPE html>
         <div><label>Nama tampilan (opsional, utk URL)</label><input id="sName" placeholder="mis. hpku.local"></div>
         <div><label>Port</label><input id="sPort" type="number" placeholder="8080"></div>
       </div>
+      <div class="row" style="margin-top:10px">
+        <span class="switch"><input type="checkbox" id="sAutoUp"><label for="sAutoUp" style="margin:0">Auto-update saat start (git pull)</label></span>
+        <button class="ghost" onclick="doUpdate()">Perbarui sekarang</button>
+        <span id="updResult" class="muted small"></span>
+      </div>
       <div class="row" style="margin-top:12px"><button onclick="saveSettings()">Simpan</button><span class="muted small">Restart server utk ganti port.</span></div>
     </div>
     <div class="card">
@@ -790,7 +828,7 @@ function fmtTime(iso){try{return new Date(iso).toLocaleTimeString();}catch{retur
 async function refresh(){
   CFG=await api("/api/config");const st=await api("/api/status");
   $("#pillUrl").textContent=st.url;$("#stTokens").textContent=CFG.tokens.length;$("#stPort").textContent=CFG.settings.port;
-  const hn=(CFG.settings.displayName||"").trim();$("#epUrl").textContent=hn?("http://"+hn+":"+st.port+"/v1"):st.url+"/v1";$("#epUrl2").textContent=$("#epUrl").textContent;$("#sName").value=CFG.settings.displayName||"";
+  const hn=(CFG.settings.displayName||"").trim();$("#epUrl").textContent=hn?("http://"+hn+":"+st.port+"/v1"):st.url+"/v1";$("#epUrl2").textContent=$("#epUrl").textContent;$("#sName").value=CFG.settings.displayName||"";$("#sAutoUp").checked=CFG.settings.autoUpdate!==false;
   renderTokens();renderActivity(st.activity||[]);await refreshEgress();
 }
 async function refreshEgress(){
@@ -811,7 +849,8 @@ function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";r
 
 async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("API Key dibuat");refresh();}
 async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key dihapus");refresh();}
-async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
+async function doUpdate(){$("#updResult").textContent="Mengupdate...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"sudah terbaru"):("Gagal: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update gagal",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Gagal: "+e.message;}}
+async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();CFG.settings.autoUpdate=$("#sAutoUp").checked;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
 async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
 async function doResetRotate(){if(!confirm("Reset counter + rotasi sekarang? (memakai kuota rotasi jam ini)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counter direset. Rotasi: <b>"+(r.rotation?.ok?"OK":"GAGAL")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
 async function doRotate(){if(!confirm("Lakukan rotasi sekarang? (memakai kuota rotasi jam ini)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"GAGAL")+"</b> — "+(r.identity||r.error||"");toast("Rotasi selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
@@ -828,7 +867,7 @@ setInterval(refresh,15000);
 # HTTP handler
 # --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
-    server_version = f"PocketPool/{VERSION}"
+    server_version = f"{BRAND}/{VERSION}"
 
     def log_message(self, fmt, *args):
         sys.stderr.write(f"[{now_iso()}] {self.address_string()} {fmt % args}\n")
@@ -958,6 +997,8 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_config()
             res = rotate_identity(cfg, self.read_json().get("backend"))
             return self.send_json(res, status=200 if res.get("ok") else 500)
+        if path == "/api/update":
+            return self.send_json(update_project())
         if path == "/v1/chat/completions":
             tok, err = self.require_token()
             if err:
@@ -993,13 +1034,17 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config()
+    if cfg["settings"].get("autoUpdate", True):
+        u = update_project()
+        if u.get("ok") and u.get("changed"):
+            print(f"  [update] {u['before']} -> {u['after']}")
     host = args.host or cfg["settings"].get("host", "0.0.0.0")
     port = args.port or cfg["settings"].get("port", 8080)
     httpd = ThreadingHTTPServer((host, port), Handler)
     ip = local_ip()
 
     print("=" * 58)
-    print("  PocketPool  v" + VERSION)
+    print(f"  {BRAND}  v" + VERSION)
     print("=" * 58)
     print(f"  Dashboard : http://localhost:{port}  atau  http://{ip}:{port}")
     print(f"  API CLI   : http://{ip}:{port}/v1")
