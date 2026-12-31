@@ -27,9 +27,9 @@ if ! command -v curl-impersonate-chrome >/dev/null 2>&1; then
   curl -L -o ci.tar.gz "https://github.com/lexiforest/curl-impersonate/releases/latest/download/curl-impersonate-v2.5.0.aarch64-linux-android.tar.gz" \
     && mkdir -p ci_extract \
     && tar -xzf ci.tar.gz -C ci_extract \
-    && cp ci_extract/curl_chrome151 "$HOME/.local/bin/curl-impersonate-chrome" \
-    && cp ci_extract/curl_safari260 "$HOME/.local/bin/curl-impersonate-safari" \
-    && chmod +x "$HOME/.local/bin"/curl-impersonate-* \
+    && cp ci_extract/curl_chrome151 "$HOME/.local/bin/curl_chrome151" \
+    && cp ci_extract/curl_safari260 "$HOME/.local/bin/curl_safari260" \
+    && chmod +x "$HOME/.local/bin"/curl_chrome151 "$HOME/.local/bin"/curl_safari260 \
     && rm -rf ci.tar.gz ci_extract \
     || echo "      (curl-impersonate download failed; continuing with plain curl)"
 fi
