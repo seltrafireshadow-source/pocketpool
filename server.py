@@ -1719,6 +1719,45 @@ def run_selftest(cfg):
     dlog("selftest", f"done best={_selftest['best']}")
 
 
+class _ChunkWriter:
+    """Writes chunked-transfer-encoding frames to a raw wfile."""
+
+    def __init__(self, wfile):
+        self._w = wfile
+        self._done = False
+
+    def write(self, b):
+        if not b:
+            return 0
+        if isinstance(b, str):
+            b = b.encode("utf-8")
+        self._w.write(b"%x\r\n" % len(b) + b + b"\r\n")
+        return len(b)
+
+    def flush(self):
+        try:
+            self._w.flush()
+        except Exception:
+            pass
+
+    def end(self):
+        if self._done:
+            return
+        self._done = True
+        try:
+            self._w.write(b"0\r\n\r\n")
+            self._w.flush()
+        except Exception:
+            pass
+
+
+class _Shim:
+    """Adapter so _relay_responses_stream can write through a _ChunkWriter."""
+
+    def __init__(self, cw):
+        self.wfile = cw
+
+
 def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     """Relay SSE incrementally (headers dumped to a temp file, body streamed)."""
     import time as _t
@@ -1866,35 +1905,45 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                 pass
             dlog("provider", f"stream resp status={status} bytes={len(data)}", "WARN")
             return
-        # success: relay body incrementally
+        # success: relay body incrementally as chunked HTTP/1.1 (fetch needs framing for streams)
         try:
             handler.send_response(status)
             handler.send_header("Content-Type", ctype)
             handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("X-Accel-Buffering", "no")
             handler.send_header("Access-Control-Allow-Origin", "*")
+            handler.send_header("Transfer-Encoding", "chunked")
             handler.end_headers()
-            if transform:
-                _relay_responses_stream(proc.stdout, handler, body.get("model"))
-                try:
-                    proc.wait(timeout=10)
-                except Exception:
+            cw = _ChunkWriter(handler.wfile)
+            try:
+                if transform:
+                    _relay_responses_stream(proc.stdout, _Shim(cw), body.get("model"))
                     try:
-                        proc.kill()
+                        proc.wait(timeout=10)
                     except Exception:
-                        pass
-                log_activity({"time": now_iso(), "token": body.get("_tokenName", "?"), "model": body.get("model", "?"),
-                              "provider": provider["name"], "status": status, "stream": True})
-                return
-            out = proc.stdout
-            _total = 0
-            while True:
-                chunk = out.read1(4096) if hasattr(out, "read1") else out.read(4096)
-                if not chunk:
-                    break
-                _total += len(chunk)
-                handler.wfile.write(chunk)
-                handler.wfile.flush()
-            dlog("provider", f"stream relay done status={status} bytes={_total}")
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    log_activity({"time": now_iso(), "token": body.get("_tokenName", "?"), "model": body.get("model", "?"),
+                                  "provider": provider["name"], "status": status, "stream": True})
+                    return
+                out = proc.stdout
+                _total = 0
+                while True:
+                    chunk = out.read1(4096) if hasattr(out, "read1") else out.read(4096)
+                    if not chunk:
+                        break
+                    _total += len(chunk)
+                    cw.write(chunk)
+                    cw.flush()
+                dlog("provider", f"stream relay done status={status} bytes={_total}")
+            finally:
+                cw.end()
+                try:
+                    handler.close_connection = True
+                except Exception:
+                    pass
         except (BrokenPipeError, ConnectionResetError):
             try:
                 proc.kill()
@@ -2179,6 +2228,8 @@ setInterval(refresh,15000);
 # --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     server_version = f"{BRAND}/{VERSION}"
+    protocol_version = "HTTP/1.1"
+    # keep-alive is useful for the dashboard; stream handlers set close after their body
 
     def log_message(self, fmt, *args):
         sys.stderr.write(f"[{now_iso()}] {self.address_string()} {fmt % args}\n")
