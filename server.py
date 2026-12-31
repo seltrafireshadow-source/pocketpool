@@ -310,7 +310,7 @@ def start_wireproxy(cfg, profile_text):
     try:
         subprocess.run([wireproxy_bin, "--version"], capture_output=True, timeout=10)
     except FileNotFoundError:
-        return {"ok": False, "error": f"'{wireproxy_bin}' tidak ditemukan. Jalankan 'bash install.sh'."}
+        return {"ok": False, "error": f"'{wireproxy_bin}' not found. Run: bash install.sh."}
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
 
@@ -423,17 +423,54 @@ def build_diagnostics(cfg):
     }
 
 
+def ensure_dns():
+    """Make sure Go binaries (wgcf) can resolve DNS on Termux.
+
+    Termux' resolv.conf often points only to ::1, which Go's pure-Go resolver
+    tries and fails (connection refused). Prepend public resolvers when missing.
+    """
+    prefix = os.environ.get("PREFIX", "")
+    cands = []
+    if prefix:
+        cands.append(os.path.join(prefix, "etc", "resolv.conf"))
+    cands.append("/etc/resolv.conf")
+    target = None
+    for c in cands:
+        parent = os.path.dirname(c)
+        if parent and os.path.isdir(parent):
+            target = c
+            break
+    if not target:
+        dlog("dns", "no resolv.conf location found", "WARN")
+        return False
+    try:
+        cur = Path(target).read_text(encoding="utf-8") if os.path.exists(target) else ""
+    except Exception:
+        cur = ""
+    if "1.1.1.1" in cur and "8.8.8.8" in cur:
+        dlog("dns", f"{target} already has public resolvers")
+        return True
+    try:
+        Path(target).write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n" + cur, encoding="utf-8")
+        dlog("dns", f"prepended 1.1.1.1/8.8.8.8 to {target}")
+        return True
+    except Exception as e:
+        dlog("dns", f"could not write {target}: {e}", "WARN")
+        return False
+
+
 def rotate_warp(cfg):
     e = cfg["egress"]
     wgcf = resolve_bin(e.get("wgcfBin") or "wgcf")
     if not wgcf:
-        return {"ok": False, "backend": "warp", "error": "wgcf not found. Run: bash install.sh (or add ~/.local/bin to PATH)."}
+        return {"ok": False, "backend": "warp", "error": "'wgcf' not found. Run: bash install.sh (or switch backend)."}
+    ensure_dns()
     data_dir = egress_data_dir(cfg)
     try:
         subprocess.run([wgcf, "--version"], capture_output=True, timeout=10)
     except FileNotFoundError:
         return {"ok": False, "backend": "warp",
-                "error": f"'{wgcf}' tidak ditemukan. Jalankan 'bash install.sh' atau ganti backend.",
+                "error": f"'{wgcf}' not found. Run: bash install.sh or switch backend.",
                 "hint": "install.sh memasang wgcf ke ~/.local/bin."}
     except Exception as ex:
         return {"ok": False, "backend": "warp", "error": str(ex)}
@@ -537,7 +574,7 @@ def rotate_tor(cfg):
     try:
         subprocess.run([tor, "--version"], capture_output=True, timeout=10)
     except FileNotFoundError:
-        return {"ok": False, "backend": "tor", "error": f"'{tor}' tidak ditemukan. Install tor atau ganti backend."}
+        return {"ok": False, "backend": "tor", "error": f"'{tor}' not found. Install tor or switch backend."}
     port = 9050 + (int(secrets.token_hex(2), 16) % 1000)
     torrc = data_dir / "torrc.rotate"
     torrc.write_text(
@@ -673,7 +710,7 @@ def call_provider(provider, body, timeout=None):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20)
     except FileNotFoundError:
-        raise RuntimeError("curl tidak ditemukan. Jalankan: pkg install curl")
+        raise RuntimeError("curl not found. Run: pkg install curl")
     except subprocess.TimeoutExpired:
         raise RuntimeError("request provider timeout")
 
@@ -707,7 +744,7 @@ def proxy_chat(handler, body):
     if not provider:
         provider = default_provider(cfg)
     if not provider:
-        handler.send_json({"error": {"message": "Belum ada provider."}}, status=500)
+        handler.send_json({"error": {"message": "No provider configured."}}, status=500)
         return
 
     if not body.get("model") and provider.get("models"):
@@ -724,7 +761,7 @@ def proxy_chat(handler, body):
     try:
         status, ctype, data = do_request()
     except Exception as e:
-        handler.send_json({"error": {"message": f"Gagal menghubungi provider: {e}"}}, status=502)
+        handler.send_json({"error": {"message": f"Failed to reach provider: {e}"}}, status=502)
         return
 
     # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
@@ -735,7 +772,7 @@ def proxy_chat(handler, body):
             try:
                 status, ctype, data = do_request()
             except Exception as e:
-                handler.send_json({"error": {"message": f"Gagal setelah rotate: {e}"}}, status=502)
+                handler.send_json({"error": {"message": f"Failed after rotate: {e}"}}, status=502)
                 return
 
     try:
@@ -1056,11 +1093,11 @@ class Handler(BaseHTTPRequestHandler):
         tok = self.auth_token()
         cfg = load_config()
         if not tok:
-            return None, {"error": {"message": "Butuh 'Authorization: Bearer <token>'"}}
+            return None, {"error": {"message": "Missing 'Authorization: Bearer <api-key>'"}}
         for t in cfg["tokens"]:
             if t["token"] == tok:
                 return t, None
-        return None, {"error": {"message": "Token tidak valid"}}
+        return None, {"error": {"message": "Invalid API key"}}
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -1139,7 +1176,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_config()
             p = find_provider(cfg, body.get("name")) or default_provider(cfg)
             if not p:
-                return self.send_json({"error": {"message": "Provider tidak ada"}}, status=404)
+                return self.send_json({"error": {"message": "Provider not found"}}, status=404)
             test_body = {"model": body.get("model") or (p.get("models") or ["test"])[0],
                          "messages": [{"role": "user", "content": "Balas dengan satu kata: OK"}], "max_tokens": 20}
             try:
@@ -1185,7 +1222,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/tokens":
             tid = parse_qs(u.query).get("id", [None])[0]
             if not tid:
-                return self.send_json({"error": {"message": "Butuh ?id="}}, status=400)
+                return self.send_json({"error": {"message": "Missing ?id="}}, status=400)
             cfg = load_config()
             with _lock:
                 before = len(cfg["tokens"])
@@ -1193,7 +1230,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_config()
                 removed = before != len(cfg["tokens"])
             if not removed:
-                return self.send_json({"error": {"message": "Token tidak ada"}}, status=404)
+                return self.send_json({"error": {"message": "Key not found"}}, status=404)
             return self.send_json({"ok": True})
         self.send_json({"error": {"message": "Not found"}}, status=404)
 
@@ -1221,18 +1258,18 @@ def main():
     print("=" * 58)
     print(f"  {BRAND}  v" + VERSION)
     print("=" * 58)
-    print(f"  Dashboard : http://localhost:{port}  atau  http://{ip}:{port}")
+    print(f"  Dashboard : http://localhost:{port}  or  http://{ip}:{port}")
     print(f"  API CLI   : http://{ip}:{port}/v1")
     print(f"  Provider  : OpenCode Free  |  Backend: {cfg['egress'].get('backend')}")
     print("-" * 58)
     if cfg["tokens"]:
-        print("  Token (pakai untuk CLI HP):")
+        print("  API Keys (use for your phone CLI):")
         for t in cfg["tokens"]:
             print(f"    - {t['name']}: {t['token']}")
     else:
-        print("  Belum ada API Key. Buat di dashboard (tab API Keys).")
+        print("  No API Key yet. Create one in the dashboard (API Keys tab).")
     print("-" * 58)
-    print("  Ctrl+C untuk berhenti.\n")
+    print("  Press Ctrl+C to stop.\n")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
