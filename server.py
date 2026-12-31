@@ -1675,8 +1675,8 @@ class Handler(BaseHTTPRequestHandler):
             test_body = {"model": body.get("model") or (p.get("models") or ["test"])[0],
                          "messages": [{"role": "user", "content": "Balas dengan satu kata: OK"}], "max_tokens": 20}
             try:
-                resp = call_provider(p, test_body)
-                data = json.loads(resp.read().decode("utf-8", "replace"))
+                _st, _ct, _raw = call_provider(p, test_body)
+                data = json.loads(_raw.decode("utf-8", "replace"))
                 reply = ""
                 try:
                     reply = data["choices"][0]["message"]["content"]
