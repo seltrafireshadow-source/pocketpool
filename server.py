@@ -793,6 +793,7 @@ def call_provider(provider, body, timeout=None):
     cmd = ["curl", "-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "-H", "Accept: application/json",
+           "--connect-timeout", "15",
            "--max-time", str(to + 10),
            "-D", "-",
            "-w", "\n---LARPSTATUS:%{http_code}---",
@@ -850,6 +851,8 @@ def proxy_chat(handler, body):
     st["usage"]["requests"] = st["usage"].get("requests", 0) + 1
     save_egress_state()
     dlog("chat", f"req token={body.get('_tokenName','?')} model={body.get('model')} provider={provider['name']} stream={bool(body.get('stream'))}")
+    if body.get("stream"):
+        return proxy_chat_stream(handler, provider, body, cfg)
 
     def do_request():
         return call_provider(provider, body)
@@ -860,6 +863,15 @@ def proxy_chat(handler, body):
         handler.send_json({"error": {"message": f"Failed to reach provider: {e}"}}, status=502)
         return
 
+    if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
+        dlog("chat", "provider connect failed (status=0) -> rotating tunnel", "WARN")
+        rot = rotate_identity(cfg)
+        if rot.get("ok"):
+            try:
+                status, ctype, data = do_request()
+            except Exception as e:
+                handler.send_json({"error": {"message": f"Failed after rotate: {e}"}}, status=502)
+                return
     # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
     if cfg["egress"].get("rotateMode", "auto") == "auto" and detect_limit_error(status, data.decode("utf-8", "replace")):
         dlog("chat", f"LIMIT detected (status={status}) -> rotating", "WARN")
@@ -915,6 +927,118 @@ def update_project():
         "output": (r.stdout + r.stderr)[:500],
         "before": before, "after": after, "changed": before != after,
     }
+
+
+def proxy_chat_stream(handler, provider, body, cfg):
+    """Relay SSE incrementally (headers dumped to a temp file, body streamed)."""
+    import time as _t
+    to = int(provider.get("timeout", 120))
+    base = provider.get("baseUrl", "").rstrip("/")
+    url = base + "/chat/completions"
+    payload = json.dumps(body)
+    if provider.get("apiKey"):
+        auth = "Bearer " + provider["apiKey"]
+    else:
+        auth = None
+    retried = False
+    while True:
+        warp_proxy = get_warp_proxy()
+        hfile = egress_data_dir(cfg) / f"headers.{secrets.token_hex(4)}.txt"
+        cmd = ["curl", "-sS", "-N", "-X", "POST", url,
+               "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
+               "--connect-timeout", "15", "--max-time", str(to + 10),
+               "-D", str(hfile), "-d", payload]
+        if auth:
+            cmd += ["-H", "Authorization: " + auth]
+        if warp_proxy:
+            cmd += ["-x", warp_proxy]
+        dlog("provider", f"STREAM POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            handler.send_json({"error": {"message": "curl not found. Run: pkg install curl"}}, status=502)
+            return
+        # wait for response headers file
+        for _ in range(200):
+            if hfile.exists() and hfile.stat().st_size > 0:
+                break
+            if proc.poll() is not None:
+                break
+            _t.sleep(0.1)
+        status, ctype = 0, "text/event-stream"
+        try:
+            head = hfile.read_text(errors="replace")
+            m = re.search(r"HTTP/\S+ (\d+)", head)
+            if m:
+                status = int(m.group(1))
+            cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", head)
+            if cm:
+                ctype = cm.group(1).strip().split(";")[0]
+        except Exception:
+            pass
+        try:
+            hfile.unlink()
+        except Exception:
+            pass
+        if status == 0 and not retried and cfg["egress"].get("backend") not in (None, "none"):
+            retried = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            dlog("chat", "stream connect failed (status=0) -> rotating tunnel", "WARN")
+            if rotate_identity(cfg).get("ok"):
+                continue
+            handler.send_json({"error": {"message": "Provider connection failed via tunnel"}}, status=502)
+            return
+        if status >= 400:
+            data = proc.stdout.read() if proc.stdout else b""
+            proc.wait()
+            if not retried and detect_limit_error(status, data.decode("utf-8", "replace")):
+                retried = True
+                if rotate_identity(cfg).get("ok") and cfg["egress"].get("resumeAfterRotation", True):
+                    continue
+            try:
+                handler.send_response(status)
+                handler.send_header("Content-Type", ctype)
+                handler.send_header("Access-Control-Allow-Origin", "*")
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                handler.wfile.write(data)
+                handler.wfile.flush()
+            except Exception:
+                pass
+            dlog("provider", f"stream resp status={status} bytes={len(data)}", "WARN")
+            return
+        # success: relay body incrementally
+        try:
+            handler.send_response(status)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("Access-Control-Allow-Origin", "*")
+            handler.end_headers()
+            out = proc.stdout
+            while True:
+                chunk = out.read1(4096) if hasattr(out, "read1") else out.read(4096)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        log_activity({"time": now_iso(), "token": body.get("_tokenName", "?"), "model": body.get("model", "?"),
+                      "provider": provider["name"], "status": status, "stream": True})
+        return
 
 
 # --------------------------------------------------------------------------
