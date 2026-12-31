@@ -65,7 +65,7 @@ DEFAULT_CONFIG = {
         "wireproxyBin": "wireproxy",
         "torBin": "tor",
         "externalServerUrl": "",
-        "dataDir": "",                # default ~/.local/share/termux-ai-lite/egress
+        "dataDir": "",                # default ~/.local/share/pocketpool/egress
     },
 }
 
@@ -209,7 +209,7 @@ def egress_data_dir(cfg):
 
 def probe_exit_ip():
     try:
-        req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "termux-ai-lite"})
+        req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "pocketpool"})
         body = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", "replace")
         m = re.search(r"^ip=(.+)$", body, re.M)
         return m.group(1).strip() if m else ""
@@ -325,7 +325,7 @@ def start_wireproxy(cfg, profile_text):
             opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
             )
-            req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "termux-ai-lite"})
+            req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "pocketpool"})
             body = opener.open(req, timeout=8).read().decode("utf-8", "replace")
             if "warp=on" in body:
                 ready = True
