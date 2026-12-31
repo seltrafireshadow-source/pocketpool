@@ -929,7 +929,199 @@ def update_project():
     }
 
 
-def proxy_chat_stream(handler, provider, body, cfg):
+def _responses_to_messages(body):
+    msgs = []
+    if body.get("instructions"):
+        msgs.append({"role": "system", "content": body["instructions"]})
+    inp = body.get("input")
+    if isinstance(inp, str):
+        msgs.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role", "user")
+            content = item.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                parts = []
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") in ("input_text", "text"):
+                        parts.append(p.get("text", ""))
+                    elif isinstance(p, str):
+                        parts.append(p)
+                text = "\n".join(parts)
+            else:
+                text = str(content or "")
+            msgs.append({"role": role, "content": text})
+    if not msgs:
+        msgs = [{"role": "user", "content": ""}]
+    return msgs
+
+
+def _relay_responses_stream(out, handler, model):
+    rid = "resp_" + secrets.token_hex(12)
+    item_id = "msg_" + secrets.token_hex(12)
+    created = int(datetime.now(timezone.utc).timestamp())
+    seq = 0
+    started = False
+    full = ""
+    usage = None
+
+    def base(status_str):
+        return {"id": rid, "object": "response", "created_at": created, "status": status_str, "model": model, "output": []}
+
+    def emit(event, data):
+        nonlocal seq
+        data = dict(data)
+        data["sequence_number"] = seq
+        seq += 1
+        handler.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8"))
+        handler.wfile.flush()
+
+    def start_events():
+        emit("response.created", {"type": "response.created", "response": base("in_progress")})
+        emit("response.output_item.added", {"type": "response.output_item.added", "output_index": 0,
+                                            "item": {"id": item_id, "type": "message", "status": "in_progress",
+                                                     "role": "assistant", "content": []}})
+        emit("response.content_part.added", {"type": "response.content_part.added", "item_id": item_id,
+                                             "output_index": 0, "content_index": 0,
+                                             "part": {"type": "output_text", "text": "", "annotations": []}})
+    buf = b""
+    while True:
+        chunk = out.read1(4096) if hasattr(out, "read1") else out.read(4096)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                continue
+            try:
+                obj = json.loads(payload)
+            except Exception:
+                continue
+            if obj.get("usage"):
+                usage = obj["usage"]
+            for ch in obj.get("choices", []) or []:
+                text = ((ch.get("delta") or {}).get("content") or "")
+                if not started:
+                    started = True
+                    start_events()
+                if text:
+                    full += text
+                    emit("response.output_text.delta", {"type": "response.output_text.delta", "item_id": item_id,
+                                                         "output_index": 0, "content_index": 0, "delta": text})
+    if not started:
+        started = True
+        start_events()
+    emit("response.output_text.done", {"type": "response.output_text.done", "item_id": item_id,
+                                        "output_index": 0, "content_index": 0, "text": full})
+    emit("response.content_part.done", {"type": "response.content_part.done", "item_id": item_id,
+                                         "output_index": 0, "content_index": 0,
+                                         "part": {"type": "output_text", "text": full, "annotations": []}})
+    emit("response.output_item.done", {"type": "response.output_item.done", "output_index": 0,
+                                        "item": {"id": item_id, "type": "message", "status": "completed",
+                                                 "role": "assistant",
+                                                 "content": [{"type": "output_text", "text": full, "annotations": []}]}})
+    comp = base("completed")
+    comp["output"] = [{"id": item_id, "type": "message", "status": "completed", "role": "assistant",
+                       "content": [{"type": "output_text", "text": full, "annotations": []}]}]
+    if usage:
+        comp["usage"] = {"input_tokens": usage.get("prompt_tokens", 0),
+                         "output_tokens": usage.get("completion_tokens", 0),
+                         "total_tokens": usage.get("total_tokens", 0)}
+    emit("response.completed", {"type": "response.completed", "response": comp})
+    handler.wfile.write(b"data: [DONE]\n\n")
+    handler.wfile.flush()
+
+
+def handle_responses(handler, body, token_name):
+    cfg = load_config()
+    provider = find_provider(cfg, body.get("provider")) if body.get("provider") else None
+    if not provider:
+        provider = default_provider(cfg)
+    if not provider:
+        handler.send_json({"error": {"message": "No provider configured."}}, status=500)
+        return
+    chat_body = {"model": body.get("model") or (provider.get("models") or ["big-pickle"])[0],
+                 "messages": _responses_to_messages(body), "stream": bool(body.get("stream"))}
+    if body.get("max_output_tokens"):
+        chat_body["max_tokens"] = body["max_output_tokens"]
+    for k in ("temperature", "top_p"):
+        if k in body:
+            chat_body[k] = body[k]
+    st = load_egress_state()
+    st["usage"]["requests"] = st["usage"].get("requests", 0) + 1
+    save_egress_state()
+    dlog("responses", f"req token={token_name} model={chat_body['model']} stream={chat_body['stream']}")
+    if chat_body["stream"]:
+        chat_body["_tokenName"] = token_name
+        return proxy_chat_stream(handler, provider, chat_body, cfg, transform=True)
+    try:
+        status, ctype, data = call_provider(provider, chat_body)
+    except Exception as e:
+        handler.send_json({"error": {"message": f"Failed to reach provider: {e}"}}, status=502)
+        return
+    if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
+        if rotate_identity(cfg).get("ok"):
+            try:
+                status, ctype, data = call_provider(provider, chat_body)
+            except Exception:
+                pass
+    if status != 200:
+        if cfg["egress"].get("rotateMode", "auto") == "auto" and detect_limit_error(status, data.decode("utf-8", "replace")):
+            if rotate_identity(cfg).get("ok"):
+                try:
+                    status, ctype, data = call_provider(provider, chat_body)
+                except Exception:
+                    pass
+        if status != 200:
+            try:
+                handler.send_response(status)
+                handler.send_header("Content-Type", ctype)
+                handler.send_header("Access-Control-Allow-Origin", "*")
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                handler.wfile.write(data)
+                handler.wfile.flush()
+            except Exception:
+                pass
+            return
+    try:
+        obj = json.loads(data.decode("utf-8", "replace"))
+        text = obj["choices"][0]["message"]["content"]
+        usage = obj.get("usage") or {}
+    except Exception:
+        try:
+            handler.send_response(status)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+            handler.wfile.flush()
+        except Exception:
+            pass
+        return
+    rid = "resp_" + secrets.token_hex(12)
+    resp = {"id": rid, "object": "response", "created_at": int(datetime.now(timezone.utc).timestamp()),
+            "status": "completed", "model": chat_body["model"],
+            "output": [{"id": "msg_" + secrets.token_hex(12), "type": "message", "status": "completed",
+                        "role": "assistant", "content": [{"type": "output_text", "text": text, "annotations": []}]}],
+            "usage": {"input_tokens": usage.get("prompt_tokens", 0),
+                      "output_tokens": usage.get("completion_tokens", 0),
+                      "total_tokens": usage.get("total_tokens", 0)}}
+    handler.send_json(resp)
+    log_activity({"time": now_iso(), "token": token_name, "model": chat_body["model"],
+                  "provider": provider["name"], "status": status, "stream": False})
+
+
+def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     """Relay SSE incrementally (headers dumped to a temp file, body streamed)."""
     import time as _t
     to = int(provider.get("timeout", 120))
@@ -1030,6 +1222,18 @@ def proxy_chat_stream(handler, provider, body, cfg):
             handler.send_header("Cache-Control", "no-cache")
             handler.send_header("Access-Control-Allow-Origin", "*")
             handler.end_headers()
+            if transform:
+                _relay_responses_stream(proc.stdout, handler, body.get("model"))
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                log_activity({"time": now_iso(), "token": body.get("_tokenName", "?"), "model": body.get("model", "?"),
+                              "provider": provider["name"], "status": status, "stream": True})
+                return
             out = proc.stdout
             while True:
                 chunk = out.read1(4096) if hasattr(out, "read1") else out.read(4096)
@@ -1450,6 +1654,12 @@ class Handler(BaseHTTPRequestHandler):
                 os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
             threading.Thread(target=_restart, daemon=True).start()
             return self.send_json({"ok": True, "note": "restarting..."})
+        if path == "/v1/responses":
+            tok, err = self.require_token()
+            if err:
+                return self.send_json(err, status=401)
+            rbody = self.read_json()
+            return handle_responses(self, rbody, tok["name"])
         if path == "/v1/chat/completions":
             tok, err = self.require_token()
             if err:
