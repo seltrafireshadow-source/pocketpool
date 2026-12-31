@@ -2262,11 +2262,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _read_body(self):
+        if getattr(self, "_body_bytes", None) is None:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            self._body_bytes = self.rfile.read(length) if length else b"{}"
+        return self._body_bytes
+
     def read_json(self):
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        raw = self.rfile.read(length) if length else b"{}"
         try:
-            return json.loads(raw or b"{}")
+            return json.loads(self._read_body() or b"{}")
         except Exception:
             return {}
 
@@ -2349,6 +2353,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        self._body_bytes = None
+        # Always consume the request body first: an early 401/404 reply otherwise leaves
+        # bytes in the socket and corrupts the next request on a keep-alive connection.
+        self._read_body()
         if path == "/api/tokens":
             body = self.read_json()
             cfg = load_config()
