@@ -31,6 +31,10 @@ bash start.sh
 ```
 
 Then open **http://localhost:8080**.
+Quick check (pool status + one real chat request):
+```bash
+python3 check.py
+```
 
 ## Full guide (from scratch, for beginners)
 
@@ -123,6 +127,7 @@ actually answered, and the reset countdown when a pool is empty.
 
 ```text
 server.py          # server + dashboard + routing engine (single file)
+check.py           # one-command check: pools + real chat request
 install.sh         # one-time setup: python + wgcf + wireproxy + curl-impersonate + libc++
 start.sh           # run the server
 .gitignore         # config.json & egress-state.json are not committed
