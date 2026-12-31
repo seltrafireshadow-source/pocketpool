@@ -1,0 +1,6 @@
+# config & state lokal (jangan di-commit — bisa berisi token)
+config.json
+egress-state.json
+*.tmp
+__pycache__/
+*.pyc

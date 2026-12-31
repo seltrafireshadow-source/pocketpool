@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+LarpCode Web (OpenCode Free) — WARP Limit Reset
+===============================================
+Server web satu file untuk Termux. Hanya pakai provider OpenCode Free.
+
+Ide inti (meniru LarpCode): pool gratis opencode.ai membatasi PER IP.
+Dengan merotasi identitas WARP/Tor ke exit IP baru, limit terasa ter-reset.
+
+Jalankan:  python server.py   (atau:  bash start.sh)
+Dashboard: http://localhost:8080
+"""
+
+import json
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import urllib.request
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+VERSION = "1.2.0"
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "config.json"
+STATE_FILE = BASE_DIR / "egress-state.json"
+
+# --------------------------------------------------------------------------
+# Konfigurasi default — HANYA OpenCode Free
+# --------------------------------------------------------------------------
+DEFAULT_CONFIG = {
+    "settings": {
+        "host": "0.0.0.0",
+        "port": 8080,
+        "defaultProvider": "OpenCode Free",
+    },
+    "providers": [
+        {
+            "name": "OpenCode Free",
+            "baseUrl": "https://opencode.ai/inference/openai/v1",
+            "apiKey": "",  # model gratis tidak butuh API key
+            "models": ["big-pickle", "deepseek-v4.1-flash-free", "beam-free"],
+            "isDefault": True,
+            "timeout": 120,
+        },
+    ],
+    "tokens": [],
+    "egress": {
+        "backend": "warp",            # warp | larpcode | tor | none
+        "warpProtocol": "wireguard",
+        "autoRotate": True,           # rotasi otomatis saat kena limit
+        "resumeAfterRotation": True,  # retry request setelah rotate
+        "maxRotationsPerHour": 30,
+        "wgcfBin": "wgcf",
+        "wireproxyBin": "wireproxy",
+        "torBin": "tor",
+        "larpcodeServerUrl": "",
+        "dataDir": "",                # default ~/.local/share/larpcode-web/egress
+    },
+}
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def gen_token():
+    return "larp_" + secrets.token_urlsafe(24)
+
+
+def gen_id():
+    return secrets.token_hex(6)
+
+
+def default_egress_state():
+    return {
+        "currentIdentity": "",
+        "currentExitIp": "",
+        "rotations": [],
+        "burnedIps": [],
+        "hourlyCount": 0,
+        "hourlyWindowStart": now_iso(),
+        "usage": {"requests": 0, "lastReset": now_iso()},
+    }
+
+
+_lock = threading.Lock()
+_state_lock = threading.Lock()
+_config = None
+_egress_state = None
+_started_at = datetime.now(timezone.utc)
+_activity = []
+
+
+def load_config():
+    global _config
+    with _lock:
+        if _config is not None:
+            return _config
+        if CONFIG_FILE.exists():
+            try:
+                data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+                cfg = dict(DEFAULT_CONFIG)
+                cfg.update(data)
+                cfg["settings"] = {**DEFAULT_CONFIG["settings"], **data.get("settings", {})}
+                cfg["egress"] = {**DEFAULT_CONFIG["egress"], **data.get("egress", {})}
+                _config = cfg
+                return _config
+            except Exception as e:
+                print(f"[warn] config.json rusak, pakai default: {e}", file=sys.stderr)
+        _config = json.loads(json.dumps(DEFAULT_CONFIG))
+        _config["tokens"].append(
+            {"id": gen_id(), "token": gen_token(), "name": "default", "provider": "", "createdAt": now_iso()}
+        )
+        save_config()
+        return _config
+
+
+def save_config():
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_config, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(CONFIG_FILE)
+
+
+def load_egress_state():
+    global _egress_state
+    with _state_lock:
+        if _egress_state is not None:
+            return _egress_state
+        if STATE_FILE.exists():
+            try:
+                _egress_state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                return _egress_state
+            except Exception:
+                pass
+        _egress_state = default_egress_state()
+        save_egress_state()
+        return _egress_state
+
+
+def save_egress_state():
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_egress_state, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def find_provider(cfg, name):
+    for p in cfg["providers"]:
+        if p.get("name") == name:
+            return p
+    return None
+
+
+def default_provider(cfg):
+    name = cfg["settings"].get("defaultProvider")
+    p = find_provider(cfg, name)
+    if p:
+        return p
+    for p in cfg["providers"]:
+        if p.get("isDefault"):
+            return p
+    return cfg["providers"][0] if cfg["providers"] else None
+
+
+def log_activity(entry):
+    _activity.append(entry)
+    if len(_activity) > 200:
+        del _activity[0: len(_activity) - 200]
+
+
+# --------------------------------------------------------------------------
+# Mesin Egress / Reset Limit (meniru LarpCode)
+# --------------------------------------------------------------------------
+def egress_data_dir(cfg):
+    e = cfg["egress"]
+    d = e.get("dataDir") or str(Path.home() / ".local/share/larpcode-web/egress")
+    p = Path(d)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def probe_exit_ip():
+    try:
+        req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "larpcode-web"})
+        body = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", "replace")
+        m = re.search(r"^ip=(.+)$", body, re.M)
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return ""
+
+
+def burn_ip(ip, backend):
+    if not ip:
+        return
+    st = load_egress_state()
+    if ":" in ip:  # IPv6 /64 -> held until next UTC midnight + 65m
+        now = datetime.now(timezone.utc)
+        next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        exp = next_midnight + timedelta(minutes=65)
+    else:  # IPv4 -> 24h
+        exp = datetime.now(timezone.utc) + timedelta(hours=24)
+    st["burnedIps"] = [b for b in st["burnedIps"] if not (b["ip"] == ip and b.get("expiresAt", "") >= now_iso())]
+    st["burnedIps"].append({"ip": ip, "burnedAt": now_iso(), "expiresAt": exp.strftime("%Y-%m-%dT%H:%M:%SZ"), "backend": backend})
+    if len(st["burnedIps"]) > 200:
+        st["burnedIps"] = st["burnedIps"][-200:]
+    save_egress_state()
+
+
+def hourly_cap_ok(cfg):
+    st = load_egress_state()
+    cap = cfg["egress"].get("maxRotationsPerHour", 30)
+    window_start = st.get("hourlyWindowStart") or now_iso()
+    try:
+        ws = datetime.strptime(window_start, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except Exception:
+        ws = datetime.now(timezone.utc)
+    if datetime.now(timezone.utc) - ws >= timedelta(hours=1):
+        st["hourlyCount"] = 0
+        st["hourlyWindowStart"] = now_iso()
+        save_egress_state()
+        return True
+    return st.get("hourlyCount", 0) < cap
+
+
+# --- wireproxy (WARP tunnel -> HTTP proxy lokal) ---
+_wireproxy = {"proc": None, "proxy_url": "", "conf_path": ""}
+_wireproxy_lock = threading.Lock()
+
+
+def _random_port():
+    return 20000 + (int(secrets.token_hex(2), 16) % 20000)
+
+
+def generate_wireproxy_conf(profile_text, http_port, socks_port):
+    """Tambahkan bagian [HTTP] & [Socks5] ke profil WireGuard wgcf."""
+    return (
+        profile_text.rstrip()
+        + "\n\n[HTTP]\nBindInterface = 127.0.0.1\nBindPort = %d\n\n[Socks5]\nBindInterface = 127.0.0.1\nBindPort = %d\n"
+        % (http_port, socks_port)
+    )
+
+
+def stop_wireproxy():
+    with _wireproxy_lock:
+        p = _wireproxy.get("proc")
+        if p:
+            try:
+                p.terminate()
+                p.wait(timeout=5)
+            except Exception:
+                pass
+        _wireproxy["proc"] = None
+        _wireproxy["proxy_url"] = ""
+
+
+def start_wireproxy(cfg, profile_text):
+    """Jalankan wireproxy dengan profil wgcf -> HTTP proxy lokal (exit IP WARP)."""
+    e = cfg["egress"]
+    wireproxy_bin = e.get("wireproxyBin") or "wireproxy"
+    try:
+        subprocess.run([wireproxy_bin, "--version"], capture_output=True, timeout=10)
+    except FileNotFoundError:
+        return {"ok": False, "error": f"'{wireproxy_bin}' tidak ditemukan. Jalankan 'bash install.sh'."}
+    except Exception as ex:
+        return {"ok": False, "error": str(ex)}
+
+    stop_wireproxy()
+    data_dir = egress_data_dir(cfg)
+    http_port = _random_port()
+    socks_port = _random_port()
+    conf_path = data_dir / "wireproxy.conf"
+    conf_path.write_text(generate_wireproxy_conf(profile_text, http_port, socks_port), encoding="utf-8")
+    log_path = data_dir / "wireproxy.log"
+    try:
+        lf = open(log_path, "w")
+        proc = subprocess.Popen([wireproxy_bin, "-c", str(conf_path)], stdout=lf, stderr=lf)
+    except Exception as ex:
+        return {"ok": False, "error": str(ex)}
+
+    proxy_url = f"http://127.0.0.1:{http_port}"
+    with _wireproxy_lock:
+        _wireproxy["proc"] = proc
+        _wireproxy["proxy_url"] = proxy_url
+        _wireproxy["conf_path"] = str(conf_path)
+
+    # tunggu tunnel siap: probe warp=on lewat proxy
+    ready = False
+    exit_ip = ""
+    import time as _t
+    for _ in range(15):
+        _t.sleep(1)
+        if proc.poll() is not None:
+            break
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
+            req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "larpcode-web"})
+            body = opener.open(req, timeout=8).read().decode("utf-8", "replace")
+            if "warp=on" in body:
+                ready = True
+                m = re.search(r"^ip=(.+)$", body, re.M)
+                exit_ip = m.group(1).strip() if m else ""
+                break
+        except Exception:
+            continue
+    return {
+        "ok": True, "proxy_url": proxy_url, "ready": ready, "exit_ip": exit_ip,
+        "note": "wireproxy aktif (warp=on)." if ready else "wireproxy dijalankan (warp=on belum terverifikasi).",
+    }
+
+
+def get_warp_proxy():
+    with _wireproxy_lock:
+        p = _wireproxy.get("proc")
+        if p and p.poll() is None:
+            return _wireproxy.get("proxy_url", "")
+    return ""
+
+
+def rotate_warp(cfg):
+    e = cfg["egress"]
+    wgcf = e.get("wgcfBin") or "wgcf"
+    data_dir = egress_data_dir(cfg)
+    try:
+        subprocess.run([wgcf, "--version"], capture_output=True, timeout=10)
+    except FileNotFoundError:
+        return {"ok": False, "backend": "warp",
+                "error": f"'{wgcf}' tidak ditemukan. Jalankan 'bash install.sh' atau ganti backend.",
+                "hint": "install.sh memasang wgcf ke ~/.local/bin."}
+    except Exception as ex:
+        return {"ok": False, "backend": "warp", "error": str(ex)}
+
+    acct = data_dir / "wgcf-account.toml"
+    profile_path = data_dir / "wgcf-profile.conf"
+    try:
+        r = subprocess.run([wgcf, "register", "--accept-tos"], capture_output=True, text=True, timeout=90, cwd=str(data_dir))
+        if r.returncode != 0 or not profile_path.exists():
+            subprocess.run([wgcf, "generate"], capture_output=True, text=True, timeout=60, cwd=str(data_dir))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "backend": "warp", "error": "wgcf register timeout"}
+    except Exception as ex:
+        return {"ok": False, "backend": "warp", "error": str(ex)}
+
+    new_id = ""
+    try:
+        txt = acct.read_text(encoding="utf-8")
+        m = re.search(r'client_id\s*=\s*"([^"]+)"', txt)
+        if m:
+            new_id = m.group(1)
+    except Exception:
+        pass
+
+    res = {"ok": True, "backend": "warp", "identity": new_id or ("warp-" + secrets.token_hex(8)),
+           "note": "Identitas WARP baru terdaftar."}
+    try:
+        profile_text = profile_path.read_text(encoding="utf-8")
+    except Exception:
+        profile_text = ""
+    if profile_text:
+        wp = start_wireproxy(cfg, profile_text)
+        res["wireproxy"] = wp
+        if wp.get("ok") and wp.get("exit_ip"):
+            res["exitIp"] = wp["exit_ip"]
+    return res
+
+
+def rotate_larpcode(cfg):
+    e = cfg["egress"]
+    url = (e.get("larpcodeServerUrl") or "").rstrip("/")
+    if not url:
+        return {"ok": False, "backend": "larpcode", "error": "larpcodeServerUrl kosong."}
+    try:
+        req = urllib.request.Request(url + "/_larpcode/egress/rotate", data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        resp = urllib.request.urlopen(req, timeout=60)
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+        return {"ok": True, "backend": "larpcode", "identity": data.get("identity", ""), "outcome": data.get("outcome", ""), "raw": data}
+    except Exception as ex:
+        return {"ok": False, "backend": "larpcode", "error": str(ex)}
+
+
+def rotate_tor(cfg):
+    e = cfg["egress"]
+    tor = e.get("torBin") or "tor"
+    data_dir = egress_data_dir(cfg)
+    try:
+        subprocess.run([tor, "--version"], capture_output=True, timeout=10)
+    except FileNotFoundError:
+        return {"ok": False, "backend": "tor", "error": f"'{tor}' tidak ditemukan. Install tor atau ganti backend."}
+    port = 9050 + (int(secrets.token_hex(2), 16) % 1000)
+    torrc = data_dir / "torrc.rotate"
+    torrc.write_text(
+        f"SocksPort 127.0.0.1:{port}\nControlPort 127.0.0.1:{port+1}\n"
+        f"CookieAuthentication 0\nDataDirectory {data_dir}/tordata\nClientOnly 1\nAvoidDiskWrites 1\n",
+        encoding="utf-8",
+    )
+    (data_dir / "tordata").mkdir(exist_ok=True)
+    proc = None
+    try:
+        proc = subprocess.Popen([tor, "-f", str(torrc)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import time as _t
+        ip = ""
+        for _ in range(20):
+            _t.sleep(1)
+            try:
+                r = subprocess.run(["curl", "-s", "--socks5-hostname", f"127.0.0.1:{port}",
+                                    "https://check.torproject.org/api/ip"], capture_output=True, text=True, timeout=10)
+                if r.returncode == 0 and "IP" in r.stdout:
+                    ip = json.loads(r.stdout).get("IP", "")
+                    break
+            except Exception:
+                continue
+        return {"ok": bool(ip), "backend": "tor", "identity": "tor-circuit-" + secrets.token_hex(6),
+                "exitIp": ip, "note": "Sirkuit Tor baru."}
+    except Exception as ex:
+        return {"ok": False, "backend": "tor", "error": str(ex)}
+    finally:
+        if proc:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
+def rotate_identity(cfg, backend=None):
+    backend = backend or cfg["egress"].get("backend", "warp")
+    if not hourly_cap_ok(cfg):
+        return {"ok": False, "backend": backend, "error": "Cap rotasi per jam tercapai."}
+
+    old_ip = load_egress_state().get("currentExitIp", "")
+    if backend == "warp":
+        res = rotate_warp(cfg)
+    elif backend == "larpcode":
+        res = rotate_larpcode(cfg)
+    elif backend == "tor":
+        res = rotate_tor(cfg)
+    else:
+        res = {"ok": True, "backend": "none", "identity": "identity-" + secrets.token_hex(8),
+               "note": "Backend 'none': hanya reset counter."}
+
+    st = load_egress_state()
+    old_identity = st.get("currentIdentity", "")
+    new_identity = res.get("identity", "")
+    if res.get("ok"):
+        st["hourlyCount"] = st.get("hourlyCount", 0) + 1
+        st["currentIdentity"] = new_identity
+        new_ip = res.get("exitIp") or probe_exit_ip()
+        if new_ip:
+            st["currentExitIp"] = new_ip
+        if old_ip:
+            burn_ip(old_ip, backend)
+        st["rotations"].append({"time": now_iso(), "backend": backend, "oldIdentity": old_identity,
+                                "newIdentity": new_identity, "oldIp": old_ip, "newIp": res.get("exitIp", ""), "outcome": "ok"})
+        if len(st["rotations"]) > 100:
+            st["rotations"] = st["rotations"][-100:]
+        save_egress_state()
+    else:
+        st["rotations"].append({"time": now_iso(), "backend": backend, "oldIdentity": old_identity,
+                                "newIdentity": "", "outcome": "failed", "error": res.get("error", "")})
+        if len(st["rotations"]) > 100:
+            st["rotations"] = st["rotations"][-100:]
+        save_egress_state()
+    res["state"] = {"hourlyCount": st.get("hourlyCount", 0), "currentIdentity": st.get("currentIdentity", ""),
+                    "currentExitIp": st.get("currentExitIp", ""), "burnedIps": len(st.get("burnedIps", []))}
+    return res
+
+
+def reset_usage_counters(cfg):
+    st = load_egress_state()
+    st["usage"] = {"requests": 0, "lastReset": now_iso()}
+    save_egress_state()
+    return {"requests": 0, "lastReset": st["usage"]["lastReset"]}
+
+
+def reset_and_rotate(cfg, backend=None):
+    counters = reset_usage_counters(cfg)
+    rot = rotate_identity(cfg, backend)
+    return {"counters": counters, "rotation": rot}
+
+
+def _resp_status(resp):
+    return getattr(resp, "status", None) or getattr(resp, "code", 200)
+
+
+def detect_limit_error(status, body_text):
+    if status in (402, 403, 429):
+        return True
+    t = (body_text or "").lower()
+    keys = ["shared-pool-limit", "free-limit", "free_limit", "freeusage", "rate limit", "ratelimit",
+            "quota", "usage limit", "limit reached", "too many requests"]
+    return any(k in t for k in keys)
+
+
+# --------------------------------------------------------------------------
+# Proxy ke OpenCode Free (+ auto-rotate saat kena limit)
+# --------------------------------------------------------------------------
+def call_provider(provider, body, timeout=None):
+    """Panggil provider via curl (fingerprint TLS diterima opencode.ai, hindari Error 1010).
+    Kembalikan (status:int, content_type:str, body:bytes)."""
+    base = provider.get("baseUrl", "").rstrip("/")
+    if not base:
+        raise ValueError("Provider baseUrl kosong")
+    url = base + "/chat/completions"
+    payload = json.dumps(body)
+    to = int(timeout or provider.get("timeout", 120))
+    cmd = ["curl", "-sS", "-X", "POST", url,
+           "-H", "Content-Type: application/json",
+           "-H", "Accept: application/json",
+           "--max-time", str(to + 10),
+           "-D", "-",
+           "-w", "\n---LARPSTATUS:%{http_code}---",
+           "-d", payload]
+    if provider.get("apiKey"):
+        cmd += ["-H", "Authorization: Bearer " + provider["apiKey"]]
+    warp_proxy = get_warp_proxy()
+    if warp_proxy:
+        cmd += ["-x", warp_proxy]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20)
+    except FileNotFoundError:
+        raise RuntimeError("curl tidak ditemukan. Jalankan: pkg install curl")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("request provider timeout")
+
+    raw = r.stdout or ""
+    status = 200
+    m = re.search(r"---LARPSTATUS:(\d+)---", raw)
+    if m:
+        status = int(m.group(1))
+        raw = raw[: m.start()] + raw[m.end():]
+    # Pisahkan headers & body (-D - mencetak headers sebelum body)
+    sep = raw.find("\r\n\r\n")
+    if sep != -1:
+        header_txt, body_txt = raw[:sep], raw[sep + 4:]
+    else:
+        sep2 = raw.find("\n\n")
+        if sep2 != -1:
+            header_txt, body_txt = raw[:sep2], raw[sep2 + 2:]
+        else:
+            header_txt, body_txt = "", raw
+    ctype = "application/json"
+    cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", header_txt)
+    if cm:
+        ctype = cm.group(1).strip().split(";")[0]
+    return status, ctype, body_txt.encode("utf-8")
+
+
+def proxy_chat(handler, body):
+    cfg = load_config()
+    provider = find_provider(cfg, body.get("provider")) if body.get("provider") else None
+    if not provider:
+        provider = default_provider(cfg)
+    if not provider:
+        handler.send_json({"error": {"message": "Belum ada provider."}}, status=500)
+        return
+
+    if not body.get("model") and provider.get("models"):
+        body["model"] = provider["models"][0]
+
+    st = load_egress_state()
+    st["usage"]["requests"] = st["usage"].get("requests", 0) + 1
+    save_egress_state()
+
+    def do_request():
+        return call_provider(provider, body)
+
+    try:
+        status, ctype, data = do_request()
+    except Exception as e:
+        handler.send_json({"error": {"message": f"Gagal menghubungi provider: {e}"}}, status=502)
+        return
+
+    # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
+    if cfg["egress"].get("autoRotate", True) and detect_limit_error(status, data.decode("utf-8", "replace")):
+        rot = rotate_identity(cfg)
+        if rot.get("ok") and cfg["egress"].get("resumeAfterRotation", True):
+            try:
+                status, ctype, data = do_request()
+            except Exception as e:
+                handler.send_json({"error": {"message": f"Gagal setelah rotate: {e}"}}, status=502)
+                return
+
+    try:
+        handler.send_response(status)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+        handler.wfile.flush()
+    except Exception:
+        pass  # klien mungkin disconnect
+
+    log_activity({"time": now_iso(), "token": body.get("_tokenName", "?"), "model": body.get("model", "?"),
+                  "provider": provider["name"], "status": status, "stream": bool(body.get("stream"))})
+
+
+# --------------------------------------------------------------------------
+# HTML dashboard
+# --------------------------------------------------------------------------
+HTML = r"""<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LarpCode Web — OpenCode Free</title>
+<style>
+  :root{--bg:#0f1420;--card:#171e2e;--line:#263149;--txt:#e8edf7;--mut:#93a0b8;--acc:#4f8cff;--ok:#3ecf8e;--err:#ff5c7a;}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt);line-height:1.5}
+  .wrap{max-width:980px;margin:0 auto;padding:16px}
+  header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  header h1{font-size:20px;margin:0}
+  .pill{font-size:12px;background:var(--card);border:1px solid var(--line);padding:4px 10px;border-radius:999px;color:var(--mut)}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}
+  .tab{padding:8px 14px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--mut);cursor:pointer;font-size:14px}
+  .tab.active{background:var(--acc);color:#fff;border-color:var(--acc)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+  .card h2{font-size:15px;margin:0 0 10px}
+  .muted{color:var(--mut);font-size:13px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  input,select{background:#0f1524;border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:8px 10px;font-size:14px;width:100%}
+  label{font-size:12px;color:var(--mut);display:block;margin:8px 0 4px}
+  button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:9px 14px;font-size:14px;cursor:pointer}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--txt)}
+  button.danger{background:var(--err)}
+  button.ok{background:var(--ok);color:#04210f}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--mut);font-weight:600}
+  code{background:#0f1524;border:1px solid var(--line);padding:2px 6px;border-radius:6px;font-size:12px;word-break:break-all}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:640px){.grid2{grid-template-columns:1fr}}
+  .hidden{display:none}
+  .kv{display:flex;gap:8px;flex-wrap:wrap}
+  .kv .item{background:#0f1524;border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:130px}
+  .kv .item b{display:block;font-size:18px}
+  .kv .item span{font-size:12px;color:var(--mut)}
+  .toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ok);color:#04210f;padding:10px 16px;border-radius:10px;font-size:14px;opacity:0;transition:.3s;z-index:50}
+  .toast.show{opacity:1}
+  .small{font-size:12px}
+  .switch{display:flex;align-items:center;gap:8px}
+  .switch input{width:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>LarpCode Web — OpenCode Free</h1>
+    <span class="pill" id="pillUrl">—</span>
+    <span class="pill" id="pillVer">v__VERSION__</span>
+  </header>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="dash">Dashboard</div>
+    <div class="tab" data-tab="egress">Limit &amp; Reset</div>
+    <div class="tab" data-tab="tokens">Token</div>
+    <div class="tab" data-tab="settings">Pengaturan</div>
+  </div>
+
+  <section id="tab-dash">
+    <div class="card">
+      <h2>Ringkasan</h2>
+      <div class="kv">
+        <div class="item"><b id="stTokens">0</b><span>Token aktif</span></div>
+        <div class="item"><b id="stBackend">—</b><span>Backend egress</span></div>
+        <div class="item"><b id="stRot">0</b><span>Rotasi jam ini</span></div>
+        <div class="item"><b id="stPort">—</b><span>Port</span></div>
+      </div>
+      <p class="muted" style="margin-top:12px">Provider: <b>OpenCode Free</b> (big-pickle, deepseek-v4.1-flash-free, beam-free) — tanpa API key.</p>
+      <p>CLI HP diarahkan ke:</p>
+      <p><code id="epUrl">http://localhost:8080/v1</code></p>
+    </div>
+    <div class="card">
+      <h2>Aktivitas terakhir</h2>
+      <table id="tblActivity"><thead><tr><th>Waktu</th><th>Token</th><th>Model</th><th>Provider</th><th>Status</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-egress" class="hidden">
+    <div class="card">
+      <h2>Reset limit via WARP</h2>
+      <p class="muted small">Pool gratis opencode.ai membatasi per IP. Rotasi identitas WARP → exit IP baru → limit ter-reset. Server meniru "Reset &amp; rotate" LarpCode.</p>
+      <div class="row" style="margin-top:10px">
+        <button class="ok" onclick="doResetRotate()">Reset &amp; Rotate sekarang</button>
+        <button class="ghost" onclick="doRotate()">Rotate saja</button>
+        <button class="ghost" onclick="refreshEgress()">Refresh</button>
+      </div>
+      <p id="egressResult" class="muted small"></p>
+    </div>
+    <div class="card">
+      <h2>Status egress</h2>
+      <div class="kv">
+        <div class="item"><b id="egBackend">—</b><span>Backend</span></div>
+        <div class="item"><b id="egIdentity">—</b><span>Identitas</span></div>
+        <div class="item"><b id="egExitIp">—</b><span>Exit IP</span></div>
+        <div class="item"><b id="egCount">0</b><span>Rotasi / cap</span></div>
+        <div class="item"><b id="egBurned">0</b><span>Burned IPs</span></div>
+        <div class="item"><b id="egRequests">0</b><span>Request</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Pengaturan egress</h2>
+      <div class="grid2">
+        <div><label>Backend</label>
+          <select id="eBackend">
+            <option value="warp">warp (wgcf)</option>
+            <option value="larpcode">larpcode (delegasi)</option>
+            <option value="tor">tor</option>
+            <option value="none">none (reset counter saja)</option>
+          </select>
+        </div>
+        <div><label>Cap rotasi / jam</label><input id="eCap" type="number" value="30"></div>
+        <div><label>wgcf binary</label><input id="eWgcf" placeholder="wgcf"></div>
+        <div><label>LarpCode server URL (backend=larpcode)</label><input id="eLarp" placeholder="http://127.0.0.1:4096"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <span class="switch"><input type="checkbox" id="eAuto"><label for="eAuto" style="margin:0">Auto-rotate saat kena limit</label></span>
+        <span class="switch"><input type="checkbox" id="eResume"><label for="eResume" style="margin:0">Retry setelah rotate</label></span>
+      </div>
+      <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Simpan egress</button></div>
+    </div>
+    <div class="card">
+      <h2>Riwayat rotasi</h2>
+      <table id="tblRot"><thead><tr><th>Waktu</th><th>Backend</th><th>Identitas baru</th><th>Hasil</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-tokens" class="hidden">
+    <div class="card">
+      <h2>Buat token unlimited</h2>
+      <div class="row">
+        <div style="flex:1;min-width:200px"><label>Nama token</label><input id="tokName" placeholder="hp-ku"></div>
+        <div style="align-self:flex-end"><button onclick="createToken()">+ Buat Token</button></div>
+      </div>
+      <div id="tokResult" class="hidden" style="margin-top:12px"><label>Token baru (salin):</label><code id="tokValue"></code></div>
+    </div>
+    <div class="card">
+      <h2>Daftar token</h2>
+      <table id="tblTokens"><thead><tr><th>Nama</th><th>Token</th><th>Dibuat</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <h2>Pengaturan server</h2>
+      <div class="grid2">
+        <div><label>Host</label><input id="sHost" placeholder="0.0.0.0"></div>
+        <div><label>Port</label><input id="sPort" type="number" placeholder="8080"></div>
+      </div>
+      <div class="row" style="margin-top:12px"><button onclick="saveSettings()">Simpan</button><span class="muted small">Restart server utk ganti port.</span></div>
+    </div>
+    <div class="card">
+      <h2>Cara hubungkan CLI HP</h2>
+      <p class="muted small">1. Jalankan server. 2. Buat token. 3. Di CLI HP: base URL <code id="epUrl2">http://localhost:8080/v1</code>, API key = token. 4. Tab Limit &amp; Reset: backend warp + auto-rotate.</p>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let CFG=null;
+const $=s=>document.querySelector(s);
+function toast(m,ok=true){const t=$("#toast");t.textContent=m;t.style.background=ok?"var(--ok)":"var(--err)";t.style.color=ok?"#04210f":"#fff";t.classList.add("show");setTimeout(()=>t.classList.remove("show"),2600);}
+async function api(path,opts={}){const r=await fetch(path,{headers:{"Content-Type":"application/json"},...opts});if(!r.ok){let e=await r.json().catch(()=>({error:{message:r.statusText}}));throw new Error(e.error?.message||r.statusText);}return r.json();}
+function fmtTime(iso){try{return new Date(iso).toLocaleTimeString();}catch{return iso||"—";}}
+
+async function refresh(){
+  CFG=await api("/api/config");const st=await api("/api/status");
+  $("#pillUrl").textContent=st.url;$("#stTokens").textContent=CFG.tokens.length;$("#stPort").textContent=CFG.settings.port;
+  $("#epUrl").textContent=st.url+"/v1";$("#epUrl2").textContent=st.url+"/v1";
+  renderTokens();renderActivity(st.activity||[]);await refreshEgress();
+}
+async function refreshEgress(){
+  const EG=await api("/api/egress");const e=EG.egress||{},s=EG.state||{};
+  $("#stBackend").textContent=e.backend||"—";$("#stRot").textContent=(s.hourlyCount||0)+"/"+(e.maxRotationsPerHour||30);
+  $("#egBackend").textContent=e.backend||"—";$("#egIdentity").textContent=(s.currentIdentity||"—").slice(0,18);
+  $("#egExitIp").textContent=s.currentExitIp||EG.currentPublicIp||"—";$("#egCount").textContent=(s.hourlyCount||0)+" / "+(e.maxRotationsPerHour||30);
+  $("#egBurned").textContent=(s.burnedIps||[]).length;$("#egRequests").textContent=(s.usage?.requests||0);
+  $("#eBackend").value=e.backend||"warp";$("#eCap").value=e.maxRotationsPerHour||30;$("#eWgcf").value=e.wgcfBin||"wgcf";$("#eLarp").value=e.larpcodeServerUrl||"";
+  $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;
+  const tr=$("#tblRot tbody");tr.innerHTML="";(s.rotations||[]).slice().reverse().slice(0,30).forEach(r=>{const row=document.createElement("tr");row.innerHTML=`<td>${fmtTime(r.time)}</td><td>${r.backend}</td><td><code>${(r.newIdentity||"—").slice(0,24)}</code></td><td>${r.outcome}${r.error?" — "+r.error:""}</td>`;tr.appendChild(row);});
+}
+function renderTokens(){const tb=$("#tblTokens tbody");tb.innerHTML="";CFG.tokens.forEach(t=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${t.name}</td><td><code>${t.token}</code></td><td>${fmtTime(t.createdAt)}</td><td><button class="danger small" onclick="revokeToken('${t.id}')">Hapus</button></td>`;tb.appendChild(tr);});}
+function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";rows.slice().reverse().slice(0,20).forEach(a=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${fmtTime(a.time)}</td><td>${a.token}</td><td>${a.model}</td><td>${a.provider}</td><td>${a.status}</td>`;tb.appendChild(tr);});}
+
+async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("Token dibuat");refresh();}
+async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("Token dihapus");refresh();}
+async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
+async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",larpcodeServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
+async function doResetRotate(){$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counter direset. Rotasi: <b>"+(r.rotation?.ok?"OK":"GAGAL")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
+async function doRotate(){$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"GAGAL")+"</b> — "+(r.identity||r.error||"");toast("Rotasi selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
+
+document.querySelectorAll(".tab").forEach(t=>{t.onclick=()=>{document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));t.classList.add("active");["dash","egress","tokens","settings"].forEach(n=>{$("#tab-"+n).classList.toggle("hidden",n!==t.dataset.tab);});};});
+refresh().catch(e=>toast("Gagal memuat: "+e.message,false));
+setInterval(refresh,15000);
+</script>
+</body>
+</html>"""
+
+
+# --------------------------------------------------------------------------
+# HTTP handler
+# --------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"LarpCodeWeb/{VERSION}"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"[{now_iso()}] {self.address_string()} {fmt % args}\n")
+
+    def send_json(self, obj, status=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_html(self, html, status=200):
+        data = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw or b"{}")
+        except Exception:
+            return {}
+
+    def auth_token(self):
+        auth = self.headers.get("Authorization", "")
+        m = re.match(r"Bearer\s+(.+)", auth.strip())
+        return m.group(1).strip() if m else None
+
+    def require_token(self):
+        tok = self.auth_token()
+        cfg = load_config()
+        if not tok:
+            return None, {"error": {"message": "Butuh 'Authorization: Bearer <token>'"}}
+        for t in cfg["tokens"]:
+            if t["token"] == tok:
+                return t, None
+        return None, {"error": {"message": "Token tidak valid"}}
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization")
+        self.end_headers()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            return self.send_html(HTML.replace("__VERSION__", VERSION))
+        if path == "/api/status":
+            cfg = load_config()
+            up = datetime.now(timezone.utc) - _started_at
+            mins, secs = divmod(int(up.total_seconds()), 60)
+            bh, bp = self.server.server_address[0], self.server.server_address[1]
+            shown = "localhost" if bh in ("0.0.0.0", "") else bh
+            return self.send_json({"version": VERSION, "host": bh, "port": bp, "url": f"http://{local_ip()}:{bp}",
+                                   "localUrl": f"http://{shown}:{bp}", "uptime": f"{mins}m {secs}s",
+                                   "tokens": len(cfg["tokens"]), "providers": len(cfg["providers"]), "activity": _activity[-20:]})
+        if path == "/api/config":
+            return self.send_json(load_config())
+        if path == "/api/tokens":
+            return self.send_json({"tokens": load_config()["tokens"]})
+        if path == "/api/egress":
+            cfg = load_config()
+            st = load_egress_state()
+            return self.send_json({"egress": cfg["egress"], "state": st, "currentPublicIp": st.get("currentExitIp") or probe_exit_ip()})
+        if path == "/api/egress/history":
+            st = load_egress_state()
+            return self.send_json({"rotations": st.get("rotations", []), "burnedIps": st.get("burnedIps", [])})
+        if path == "/v1/models":
+            cfg = load_config()
+            models = []
+            for p in cfg["providers"]:
+                for m in p.get("models", []):
+                    models.append({"id": m, "owned_by": p["name"]})
+            return self.send_json({"object": "list", "data": models})
+        self.send_json({"error": {"message": "Not found"}}, status=404)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/api/tokens":
+            body = self.read_json()
+            cfg = load_config()
+            with _lock:
+                tok = {"id": gen_id(), "token": gen_token(), "name": body.get("name") or "token", "createdAt": now_iso()}
+                cfg["tokens"].append(tok)
+                save_config()
+            return self.send_json(tok, status=201)
+        if path == "/api/config":
+            body = self.read_json()
+            with _lock:
+                global _config
+                _config = body
+                if "egress" not in _config:
+                    _config["egress"] = dict(DEFAULT_CONFIG["egress"])
+                save_config()
+            return self.send_json({"ok": True})
+        if path == "/api/test":
+            body = self.read_json()
+            cfg = load_config()
+            p = find_provider(cfg, body.get("name")) or default_provider(cfg)
+            if not p:
+                return self.send_json({"error": {"message": "Provider tidak ada"}}, status=404)
+            test_body = {"model": body.get("model") or (p.get("models") or ["test"])[0],
+                         "messages": [{"role": "user", "content": "Balas dengan satu kata: OK"}], "max_tokens": 20}
+            try:
+                resp = call_provider(p, test_body)
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+                reply = ""
+                try:
+                    reply = data["choices"][0]["message"]["content"]
+                except Exception:
+                    reply = str(data)[:200]
+                return self.send_json({"ok": True, "provider": p["name"], "reply": reply.strip()})
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)}, status=502)
+        if path == "/api/reset":
+            cfg = load_config()
+            return self.send_json(reset_and_rotate(cfg, self.read_json().get("backend")))
+        if path == "/api/egress/rotate":
+            cfg = load_config()
+            res = rotate_identity(cfg, self.read_json().get("backend"))
+            return self.send_json(res, status=200 if res.get("ok") else 500)
+        if path == "/v1/chat/completions":
+            tok, err = self.require_token()
+            if err:
+                return self.send_json(err, status=401)
+            body = self.read_json()
+            body["_tokenName"] = tok["name"]
+            return proxy_chat(self, body)
+        self.send_json({"error": {"message": "Not found"}}, status=404)
+
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        if u.path == "/api/tokens":
+            tid = parse_qs(u.query).get("id", [None])[0]
+            if not tid:
+                return self.send_json({"error": {"message": "Butuh ?id="}}, status=400)
+            cfg = load_config()
+            with _lock:
+                before = len(cfg["tokens"])
+                cfg["tokens"] = [t for t in cfg["tokens"] if t["id"] != tid]
+                save_config()
+                removed = before != len(cfg["tokens"])
+            if not removed:
+                return self.send_json({"error": {"message": "Token tidak ada"}}, status=404)
+            return self.send_json({"ok": True})
+        self.send_json({"error": {"message": "Not found"}}, status=404)
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="LarpCode Web (OpenCode Free) — WARP Limit Reset")
+    ap.add_argument("--host", default=None)
+    ap.add_argument("--port", type=int, default=None)
+    args = ap.parse_args()
+
+    cfg = load_config()
+    host = args.host or cfg["settings"].get("host", "0.0.0.0")
+    port = args.port or cfg["settings"].get("port", 8080)
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    ip = local_ip()
+
+    print("=" * 58)
+    print("  LarpCode Web (OpenCode Free)  v" + VERSION)
+    print("=" * 58)
+    print(f"  Dashboard : http://localhost:{port}  atau  http://{ip}:{port}")
+    print(f"  API CLI   : http://{ip}:{port}/v1")
+    print(f"  Provider  : OpenCode Free  |  Backend: {cfg['egress'].get('backend')}")
+    print("-" * 58)
+    print("  Token default (pakai untuk CLI HP):")
+    for t in cfg["tokens"]:
+        print(f"    - {t['name']}: {t['token']}")
+    print("-" * 58)
+    print("  Ctrl+C untuk berhenti.\n")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[info] Server dihentikan.")
+        httpd.shutdown()
+
+
+if __name__ == "__main__":
+    main()
