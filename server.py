@@ -705,32 +705,32 @@ HTML = r"""<!DOCTYPE html>
     <div class="tab active" data-tab="dash">Dashboard</div>
     <div class="tab" data-tab="egress">Network</div>
     <div class="tab" data-tab="tokens">API Keys</div>
-    <div class="tab" data-tab="settings">Pengaturan</div>
+    <div class="tab" data-tab="settings">Settings</div>
   </div>
 
   <section id="tab-dash">
     <div class="card">
-      <h2>Ringkasan</h2>
+      <h2>Overview</h2>
       <div class="kv">
-        <div class="item"><b id="stTokens">0</b><span>API Keys aktif</span></div>
-        <div class="item"><b id="stBackend">—</b><span>Backend egress</span></div>
-        <div class="item"><b id="stRot">0</b><span>Rotasi jam ini</span></div>
+        <div class="item"><b id="stTokens">0</b><span>API Keys active</span></div>
+        <div class="item"><b id="stBackend">—</b><span>Egress backend</span></div>
+        <div class="item"><b id="stRot">0</b><span>Rotations this hour</span></div>
         <div class="item"><b id="stPort">—</b><span>Port</span></div>
       </div>
       <p class="muted" style="margin-top:12px">Provider: <b>OpenCode Free</b> (big-pickle, deepseek-v4.1-flash-free, beam-free) — tanpa API key.</p>
-      <p>CLI HP diarahkan ke:</p>
-      <p><code id="epUrl">http://localhost:8080/v1</code> <button class="ghost small" onclick="copyText(document.getElementById('epUrl').textContent)">Salin</button></p>
+      <p>Point your phone CLI to:</p>
+      <p><code id="epUrl">http://localhost:8080/v1</code> <button class="ghost small" onclick="copyText(document.getElementById('epUrl').textContent)">Copy</button></p>
     </div>
     <div class="card">
-      <h2>Aktivitas terakhir</h2>
-      <table id="tblActivity"><thead><tr><th>Waktu</th><th>Token</th><th>Model</th><th>Provider</th><th>Status</th></tr></thead><tbody></tbody></table>
+      <h2>Recent activity</h2>
+      <table id="tblActivity"><thead><tr><th>Time</th><th>Key</th><th>Model</th><th>Provider</th><th>Status</th></tr></thead><tbody></tbody></table>
     </div>
   </section>
 
   <section id="tab-egress" class="hidden">
     <div class="card">
       <h2>Network &amp; Routing</h2>
-      <p class="muted small">Arahkan request lewat WARP/Tor untuk koneksi yang stabil. Merotasi identitas jaringan menjaga koneksi tetap reliabel.</p>
+      <p class="muted small">Route requests through WARP/Tor for stable connections. Rotating the network identity keeps connections reliable.</p>
       <div class="row" style="margin-top:10px">
         <button class="ok" onclick="doResetRotate()">Reset &amp; Rotate sekarang</button>
         <button class="ghost" onclick="doRotate()">Rotate saja</button>
@@ -739,7 +739,7 @@ HTML = r"""<!DOCTYPE html>
       <p id="egressResult" class="muted small"></p>
     </div>
     <div class="card">
-      <h2>Status egress</h2>
+      <h2>Egress status</h2>
       <div class="kv">
         <div class="item"><b id="egBackend">—</b><span>Backend</span></div>
         <div class="item"><b id="egIdentity">—</b><span>Identitas</span></div>
@@ -750,47 +750,47 @@ HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="card">
-      <h2>Pengaturan egress</h2>
+      <h2>Egress settings</h2>
       <div class="grid2">
         <div><label>Backend</label>
           <select id="eBackend">
             <option value="warp">warp (wgcf)</option>
-            <option value="external">external (server lain)</option>
+            <option value="external">external (other server)</option>
             <option value="tor">tor</option>
-            <option value="none">none (reset counter saja)</option>
+            <option value="none">none (counter reset only)</option>
           </select>
         </div>
-        <div><label>Mode rotasi</label>
-          <select id="eMode"><option value="auto">auto (saat kena limit)</option><option value="manual">manual (tombol)</option></select>
+        <div><label>Rotation mode</label>
+          <select id="eMode"><option value="auto">auto (on limit)</option><option value="manual">manual (button)</option></select>
         </div>
-        <div><label>Cap rotasi / jam</label><input id="eCap" type="number" value="30"></div>
+        <div><label>Rotation cap / hour</label><input id="eCap" type="number" value="30"></div>
         <div><label>wgcf binary</label><input id="eWgcf" placeholder="wgcf"></div>
         <div><label>External server URL (backend=external)</label><input id="eLarp" placeholder="http://127.0.0.1:4096"></div>
       </div>
       <div class="row" style="margin-top:10px">
-        <span class="switch"><input type="checkbox" id="eAuto"><label for="eAuto" style="margin:0">Auto-rotate saat kena limit</label></span>
-        <span class="switch"><input type="checkbox" id="eResume"><label for="eResume" style="margin:0">Retry setelah rotate</label></span>
+        <span class="switch"><input type="checkbox" id="eAuto"><label for="eAuto" style="margin:0">Auto-rotate on limit</label></span>
+        <span class="switch"><input type="checkbox" id="eResume"><label for="eResume" style="margin:0">Retry after rotate</label></span>
       </div>
       <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Simpan egress</button></div>
     </div>
     <div class="card">
-      <h2>Riwayat rotasi</h2>
-      <table id="tblRot"><thead><tr><th>Waktu</th><th>Backend</th><th>Identitas baru</th><th>Hasil</th></tr></thead><tbody></tbody></table>
+      <h2>Rotation history</h2>
+      <table id="tblRot"><thead><tr><th>Time</th><th>Backend</th><th>New identity</th><th>Result</th></tr></thead><tbody></tbody></table>
     </div>
   </section>
 
   <section id="tab-tokens" class="hidden">
     <div class="card">
-      <h2>Buat API Key</h2>
+      <h2>Create API Key</h2>
       <div class="row">
         <div style="flex:1;min-width:200px"><label>Nama token</label><input id="tokName" placeholder="hp-ku"></div>
-        <div style="align-self:flex-end"><button onclick="createToken()">+ Buat API Key</button></div>
+        <div style="align-self:flex-end"><button onclick="createToken()">+ Create API Key</button></div>
       </div>
-      <div id="tokResult" class="hidden" style="margin-top:12px"><label>API Key baru (muncul sekali, salin sekarang):</label><code id="tokValue"></code> <button class="ghost small" onclick="copyText(document.getElementById('tokValue').textContent)">Salin</button></div>
+      <div id="tokResult" class="hidden" style="margin-top:12px"><label>New API Key (shown once, copy now):</label><code id="tokValue"></code> <button class="ghost small" onclick="copyText(document.getElementById('tokValue').textContent)">Copy</button></div>
     </div>
     <div class="card">
       <h2>Daftar token</h2>
-      <table id="tblTokens"><thead><tr><th>Nama</th><th>API Key</th><th>Dibuat</th><th></th></tr></thead><tbody></tbody></table>
+      <table id="tblTokens"><thead><tr><th>Name</th><th>API Key</th><th>Created</th><th></th></tr></thead><tbody></tbody></table>
     </div>
   </section>
 
@@ -799,19 +799,19 @@ HTML = r"""<!DOCTYPE html>
       <h2>Pengaturan server</h2>
       <div class="grid2">
         <div><label>Host</label><input id="sHost" placeholder="0.0.0.0"></div>
-        <div><label>Nama tampilan (opsional, utk URL)</label><input id="sName" placeholder="mis. hpku.local"></div>
+        <div><label>Display name (optional, for URL)</label><input id="sName" placeholder="e.g. hpku.local"></div>
         <div><label>Port</label><input id="sPort" type="number" placeholder="8080"></div>
       </div>
       <div class="row" style="margin-top:10px">
-        <span class="switch"><input type="checkbox" id="sAutoUp"><label for="sAutoUp" style="margin:0">Auto-update saat start (git pull)</label></span>
-        <button class="ghost" onclick="doUpdate()">Perbarui sekarang</button>
+        <span class="switch"><input type="checkbox" id="sAutoUp"><label for="sAutoUp" style="margin:0">Auto-update on start (git pull)</label></span>
+        <button class="ghost" onclick="doUpdate()">Update now</button>
         <span id="updResult" class="muted small"></span>
       </div>
-      <div class="row" style="margin-top:12px"><button onclick="saveSettings()">Simpan</button><span class="muted small">Restart server utk ganti port.</span></div>
+      <div class="row" style="margin-top:12px"><button onclick="saveSettings()">Save</button><span class="muted small">Restart server to change port.</span></div>
     </div>
     <div class="card">
-      <h2>Cara hubungkan CLI HP</h2>
-      <p class="muted small">1. Jalankan server. 2. Buat token. 3. Di CLI HP: base URL <code id="epUrl2">http://localhost:8080/v1</code>, API key = token. 4. Tab Network: backend warp + auto-rotate.</p>
+      <h2>How to connect your phone CLI</h2>
+      <p class="muted small">1. Run the server. 2. Create an API Key. 3. In your phone CLI: base URL <code id="epUrl2">http://localhost:8080/v1</code>, API key = the key. 4. Network tab: backend warp + auto-rotate.</p>
     </div>
   </section>
 </div>
@@ -841,22 +841,22 @@ async function refreshEgress(){
   $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;
   const tr=$("#tblRot tbody");tr.innerHTML="";(s.rotations||[]).slice().reverse().slice(0,30).forEach(r=>{const row=document.createElement("tr");row.innerHTML=`<td>${fmtTime(r.time)}</td><td>${r.backend}</td><td><code>${(r.newIdentity||"—").slice(0,24)}</code></td><td>${r.outcome}${r.error?" — "+r.error:""}</td>`;tr.appendChild(row);});
 }
-function copyText(s){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(()=>toast("Disalin ke clipboard")).catch(()=>fallbackCopy(s));}else fallbackCopy(s);}
-function fallbackCopy(s){const ta=document.createElement("textarea");ta.value=s;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");toast("Disalin");}catch(e){toast("Gagal salin",false);}ta.remove();}
+function copyText(s){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(()=>toast("Copied to clipboard")).catch(()=>fallbackCopy(s));}else fallbackCopy(s);}
+function fallbackCopy(s){const ta=document.createElement("textarea");ta.value=s;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");toast("Copied");}catch(e){toast("Copy failed",false);}ta.remove();}
 function maskTok(t){return t.length>14?t.slice(0,10)+"…"+t.slice(-4):t;}
-function renderTokens(){const tb=$("#tblTokens tbody");tb.innerHTML="";CFG.tokens.forEach(t=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${t.name}</td><td><code>${maskTok(t.token)}</code> <button class="ghost small" onclick="copyText('${t.token}')">Salin</button></td><td>${fmtTime(t.createdAt)}</td><td><button class="danger small" onclick="revokeToken('${t.id}')">Hapus</button></td>`;tb.appendChild(tr);});}
+function renderTokens(){const tb=$("#tblTokens tbody");tb.innerHTML="";CFG.tokens.forEach(t=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${t.name}</td><td><code>${maskTok(t.token)}</code> <button class="ghost small" onclick="copyText('${t.token}')">Copy</button></td><td>${fmtTime(t.createdAt)}</td><td><button class="danger small" onclick="revokeToken('${t.id}')">Delete</button></td>`;tb.appendChild(tr);});}
 function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";rows.slice().reverse().slice(0,20).forEach(a=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${fmtTime(a.time)}</td><td>${a.token}</td><td>${a.model}</td><td>${a.provider}</td><td>${a.status}</td>`;tb.appendChild(tr);});}
 
-async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("API Key dibuat");refresh();}
-async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key dihapus");refresh();}
-async function doUpdate(){$("#updResult").textContent="Mengupdate...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"sudah terbaru"):("Gagal: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update gagal",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Gagal: "+e.message;}}
-async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();CFG.settings.autoUpdate=$("#sAutoUp").checked;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
-async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
-async function doResetRotate(){if(!confirm("Reset counter + rotasi sekarang? (memakai kuota rotasi jam ini)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counter direset. Rotasi: <b>"+(r.rotation?.ok?"OK":"GAGAL")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
-async function doRotate(){if(!confirm("Lakukan rotasi sekarang? (memakai kuota rotasi jam ini)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"GAGAL")+"</b> — "+(r.identity||r.error||"");toast("Rotasi selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
+async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("API Key created");refresh();}
+async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key deleted");refresh();}
+async function doUpdate(){$("#updResult").textContent="Updating...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"up to date"):("Failed: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update failed",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Failed: "+e.message;}}
+async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();CFG.settings.autoUpdate=$("#sAutoUp").checked;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Saved (restart to change port)");refresh();}
+async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress saved");refreshEgress();}
+async function doResetRotate(){if(!confirm("Reset counters + rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counters reset. Rotation: <b>"+(r.rotation?.ok?"OK":"FAILED")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
+async function doRotate(){if(!confirm("Rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"FAILED")+"</b> — "+(r.identity||r.error||"");toast("Rotation done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 
 document.querySelectorAll(".tab").forEach(t=>{t.onclick=()=>{document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));t.classList.add("active");["dash","egress","tokens","settings"].forEach(n=>{$("#tab-"+n).classList.toggle("hidden",n!==t.dataset.tab);});};});
-refresh().catch(e=>toast("Gagal memuat: "+e.message,false));
+refresh().catch(e=>toast("Failed to load: "+e.message,false));
 setInterval(refresh,15000);
 </script>
 </body>
