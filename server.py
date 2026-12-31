@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Termux AI Lite — OpenCode Free
-==============================
+PocketPool — OpenCode Free
+==========================
 Server web satu file untuk Termux. Pakai provider OpenCode Free.
 
 Fitur: manajemen token, API kompatibel-OpenAI, dan routing jaringan
@@ -620,7 +620,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Termux AI Lite</title>
+<title>PocketPool</title>
 <style>
   :root{--bg:#0f1420;--card:#171e2e;--line:#263149;--txt:#e8edf7;--mut:#93a0b8;--acc:#4f8cff;--ok:#3ecf8e;--err:#ff5c7a;}
   *{box-sizing:border-box}
@@ -663,7 +663,7 @@ HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <header>
-    <h1>Termux AI Lite</h1>
+    <h1>PocketPool</h1>
     <span class="pill" id="pillUrl">—</span>
     <span class="pill" id="pillVer">v__VERSION__</span>
   </header>
@@ -671,7 +671,7 @@ HTML = r"""<!DOCTYPE html>
   <div class="tabs">
     <div class="tab active" data-tab="dash">Dashboard</div>
     <div class="tab" data-tab="egress">Network</div>
-    <div class="tab" data-tab="tokens">Token</div>
+    <div class="tab" data-tab="tokens">API Keys</div>
     <div class="tab" data-tab="settings">Pengaturan</div>
   </div>
 
@@ -679,7 +679,7 @@ HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h2>Ringkasan</h2>
       <div class="kv">
-        <div class="item"><b id="stTokens">0</b><span>Token aktif</span></div>
+        <div class="item"><b id="stTokens">0</b><span>API Keys aktif</span></div>
         <div class="item"><b id="stBackend">—</b><span>Backend egress</span></div>
         <div class="item"><b id="stRot">0</b><span>Rotasi jam ini</span></div>
         <div class="item"><b id="stPort">—</b><span>Port</span></div>
@@ -748,16 +748,16 @@ HTML = r"""<!DOCTYPE html>
 
   <section id="tab-tokens" class="hidden">
     <div class="card">
-      <h2>Buat token API</h2>
+      <h2>Buat API Key</h2>
       <div class="row">
         <div style="flex:1;min-width:200px"><label>Nama token</label><input id="tokName" placeholder="hp-ku"></div>
-        <div style="align-self:flex-end"><button onclick="createToken()">+ Buat Token</button></div>
+        <div style="align-self:flex-end"><button onclick="createToken()">+ Buat API Key</button></div>
       </div>
-      <div id="tokResult" class="hidden" style="margin-top:12px"><label>Token baru (muncul sekali, salin sekarang):</label><code id="tokValue"></code> <button class="ghost small" onclick="copyText(document.getElementById('tokValue').textContent)">Salin</button></div>
+      <div id="tokResult" class="hidden" style="margin-top:12px"><label>API Key baru (muncul sekali, salin sekarang):</label><code id="tokValue"></code> <button class="ghost small" onclick="copyText(document.getElementById('tokValue').textContent)">Salin</button></div>
     </div>
     <div class="card">
       <h2>Daftar token</h2>
-      <table id="tblTokens"><thead><tr><th>Nama</th><th>Token</th><th>Dibuat</th><th></th></tr></thead><tbody></tbody></table>
+      <table id="tblTokens"><thead><tr><th>Nama</th><th>API Key</th><th>Dibuat</th><th></th></tr></thead><tbody></tbody></table>
     </div>
   </section>
 
@@ -809,8 +809,8 @@ function maskTok(t){return t.length>14?t.slice(0,10)+"…"+t.slice(-4):t;}
 function renderTokens(){const tb=$("#tblTokens tbody");tb.innerHTML="";CFG.tokens.forEach(t=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${t.name}</td><td><code>${maskTok(t.token)}</code> <button class="ghost small" onclick="copyText('${t.token}')">Salin</button></td><td>${fmtTime(t.createdAt)}</td><td><button class="danger small" onclick="revokeToken('${t.id}')">Hapus</button></td>`;tb.appendChild(tr);});}
 function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";rows.slice().reverse().slice(0,20).forEach(a=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${fmtTime(a.time)}</td><td>${a.token}</td><td>${a.model}</td><td>${a.provider}</td><td>${a.status}</td>`;tb.appendChild(tr);});}
 
-async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("Token dibuat");refresh();}
-async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("Token dihapus");refresh();}
+async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("API Key dibuat");refresh();}
+async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key dihapus");refresh();}
 async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Disimpan (restart utk ganti port)");refresh();}
 async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress disimpan");refreshEgress();}
 async function doResetRotate(){if(!confirm("Reset counter + rotasi sekarang? (memakai kuota rotasi jam ini)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counter direset. Rotasi: <b>"+(r.rotation?.ok?"OK":"GAGAL")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate selesai");refreshEgress();}catch(e){$("#egressResult").textContent="Gagal: "+e.message;}}
@@ -828,7 +828,7 @@ setInterval(refresh,15000);
 # HTTP handler
 # --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
-    server_version = f"TermuxAILite/{VERSION}"
+    server_version = f"PocketPool/{VERSION}"
 
     def log_message(self, fmt, *args):
         sys.stderr.write(f"[{now_iso()}] {self.address_string()} {fmt % args}\n")
@@ -987,7 +987,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="Termux AI Lite — OpenCode Free server")
+    ap = argparse.ArgumentParser(description="PocketPool — OpenCode Free server")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     args = ap.parse_args()
@@ -999,7 +999,7 @@ def main():
     ip = local_ip()
 
     print("=" * 58)
-    print("  Termux AI Lite  v" + VERSION)
+    print("  PocketPool  v" + VERSION)
     print("=" * 58)
     print(f"  Dashboard : http://localhost:{port}  atau  http://{ip}:{port}")
     print(f"  API CLI   : http://{ip}:{port}/v1")
@@ -1010,7 +1010,7 @@ def main():
         for t in cfg["tokens"]:
             print(f"    - {t['name']}: {t['token']}")
     else:
-        print("  Belum ada token. Buat di dashboard (tab Token).")
+        print("  Belum ada API Key. Buat di dashboard (tab API Keys).")
     print("-" * 58)
     print("  Ctrl+C untuk berhenti.\n")
     try:
