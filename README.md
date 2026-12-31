@@ -1,9 +1,14 @@
-# Termux AI Lite
+# PocketPool
 
-Server web ringan satu file untuk Termux. Menyediakan API kompatibel-OpenAI,
-manajemen token, dan routing jaringan (WARP/Tor) untuk koneksi yang stabil.
+**Unlimited AI pool in your pocket.** Server web ringan satu file untuk Termux/Android
+yang mengambil hanya fitur "unlimited limit pool" — tanpa fitur CLI lainnya.
+
+Menyediakan API kompatibel-OpenAI, manajemen API Key, dan routing jaringan (WARP/Tor).
 
 Default memakai provider **OpenCode Free** (tanpa API key).
+
+> Inspirasi: [LarpCode](https://github.com/Tazmyan/LarpCode). PocketPool **bukan** LarpCode —
+> ini versi ringkas khusus HP/Android yang hanya mengambil fitur unlimited pool.
 
 ## Command (Termux)
 
