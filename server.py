@@ -322,7 +322,7 @@ def start_wireproxy(cfg, profile_text):
     conf_path.write_text(generate_wireproxy_conf(profile_text, http_port, socks_port), encoding="utf-8")
     # config test first (catches bad config before spawning)
     try:
-        ct = subprocess.run([wireproxy_bin, "-c", str(conf_path), "-n"], capture_output=True, text=True, timeout=15)
+        ct = subprocess.run(_maybe_proot(wireproxy_bin, ["-c", str(conf_path), "-n"]), capture_output=True, text=True, timeout=15)
         dlog("wireproxy", f"configtest rc={ct.returncode} out={((ct.stdout or '') + (ct.stderr or ''))[-300:]!r}")
         if ct.returncode != 0:
             msg = ((ct.stderr or ct.stdout or "wireproxy config invalid")[-300:]).strip()
@@ -333,7 +333,7 @@ def start_wireproxy(cfg, profile_text):
     log_path = data_dir / "wireproxy.log"
     try:
         lf = open(log_path, "w")
-        proc = subprocess.Popen([wireproxy_bin, "-c", str(conf_path)], stdout=lf, stderr=lf)
+        proc = subprocess.Popen(_maybe_proot(wireproxy_bin, ["-c", str(conf_path)]), stdout=lf, stderr=lf)
         dlog("wireproxy", f"started bin={wireproxy_bin} pid={proc.pid} http=127.0.0.1:{http_port} conf={conf_path}")
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
@@ -468,6 +468,50 @@ def ensure_dns():
     return ok
 
 
+def _resolv_path():
+    prefix = os.environ.get("PREFIX", "")
+    if prefix:
+        p = os.path.join(prefix, "etc", "resolv.conf")
+        if os.path.exists(p):
+            return p
+    return "/etc/resolv.conf" if os.path.exists("/etc/resolv.conf") else None
+
+
+def _maybe_proot(bin_path, args):
+    """Run a Go binary under proot with a working resolv.conf bind (Termux has no /etc/resolv.conf)."""
+    proot = resolve_bin("proot")
+    resolv = _resolv_path()
+    if proot and resolv:
+        return [proot, "-b", f"{resolv}:/etc/resolv.conf", bin_path] + list(args)
+    return [bin_path] + list(args)
+
+
+def _register_via_proot(wgcf, data_dir):
+    class R:
+        returncode = 1
+        stdout = ""
+        stderr = ""
+    proot = resolve_bin("proot")
+    resolv = _resolv_path()
+    if not proot or not resolv:
+        dlog("warp", f"proot retry unavailable proot={proot} resolv={resolv}", "WARN")
+        return R()
+    acct = data_dir / "wgcf-account.toml"
+    try:
+        if acct.exists():
+            acct.unlink()
+    except Exception:
+        pass
+    cmd = [proot, "-b", f"{resolv}:/etc/resolv.conf", wgcf, "register", "--accept-tos"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90, cwd=str(data_dir))
+        dlog("warp", f"register(proot) rc={r.returncode} out={((r.stderr or '') + (r.stdout or ''))[-300:]!r}")
+        return r
+    except Exception as ex:
+        dlog("warp", f"proot register failed: {ex}", "ERROR")
+        return R()
+
+
 def rotate_warp(cfg):
     e = cfg["egress"]
     wgcf = resolve_bin(e.get("wgcfBin") or "wgcf")
@@ -498,6 +542,8 @@ def rotate_warp(cfg):
     try:
         r = subprocess.run([wgcf, "register", "--accept-tos"], capture_output=True, text=True, timeout=90, cwd=str(data_dir))
         dlog("warp", f"register(fresh) rc={r.returncode} out={((r.stderr or '') + (r.stdout or ''))[-300:]!r}")
+        if r.returncode != 0:
+            r = _register_via_proot(wgcf, data_dir)
         if r.returncode != 0 and bak.exists():
             try:
                 if acct.exists():
