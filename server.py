@@ -285,7 +285,7 @@ def _random_port():
 def generate_wireproxy_conf(profile_text, http_port, socks_port):
     return (
         profile_text.rstrip()
-        + "\n\n[http]\nBindAddress = 127.0.0.1:%d\n\n[Socks5]\nBindAddress = 127.0.0.1:%d\n"
+        + "\n\n[http]\nBindAddress = 127.0.0.1:%d\n\n[Socks5]\nBindAddress = 127.0.0.1:%d\n\n[Resolve]\nResolveStrategy = ipv6\n"
         % (http_port, socks_port)
     )
 
@@ -817,6 +817,8 @@ def call_provider(provider, body, timeout=None):
     cmd = ["curl", "-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "-H", "Accept: application/json",
+           "-H", "User-Agent: opencode/stable/2.3.0/cli",
+           "-H", "x-opencode-client: cli",
            "--connect-timeout", "15",
            "--max-time", str(to + 10),
            "-D", "-",
@@ -826,7 +828,7 @@ def call_provider(provider, body, timeout=None):
         cmd += ["-H", "Authorization: Bearer " + provider["apiKey"]]
     warp_proxy = get_warp_proxy()
     if warp_proxy:
-        cmd += ["-x", warp_proxy]
+        cmd += ["-x", warp_proxy, "-6"]
     dlog("provider", f"POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20)
@@ -1171,12 +1173,13 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         warp_proxy = get_warp_proxy()
         cmd = ["curl", "-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
+               "-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli",
                "--connect-timeout", "15", "--max-time", str(to + 10),
                "-D", "-", "-d", payload]
         if auth:
             cmd += ["-H", "Authorization: " + auth]
         if warp_proxy:
-            cmd += ["-x", warp_proxy]
+            cmd += ["-x", warp_proxy, "-6"]
         dlog("provider", f"STREAM POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
