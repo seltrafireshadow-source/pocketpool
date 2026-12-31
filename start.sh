@@ -11,12 +11,14 @@ if command -v python3 >/dev/null 2>&1; then
 elif command -v python >/dev/null 2>&1; then
   PY=python
 else
-  echo "[error] Python tidak ditemukan. Jalankan dulu:  bash install.sh"
+  echo "[error] Python not found. Run this first:  bash install.sh"
   exit 1
 fi
 
-# Pastikan ~/.local/bin (wgcf) ada di PATH kalau ada
+# Make sure ~/.local/bin (wgcf, curl_chrome151) is on PATH when present
 [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"
 
+# Keep the CPU awake so the tunnel and server stay alive while the screen is off
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+
 exec "$PY" server.py "$@"
