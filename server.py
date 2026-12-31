@@ -450,13 +450,22 @@ def ensure_dns():
     if "1.1.1.1" in cur and "8.8.8.8" in cur:
         dlog("dns", f"{target} already has public resolvers")
         return True
+    ok = False
     try:
         Path(target).write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n" + cur, encoding="utf-8")
         dlog("dns", f"prepended 1.1.1.1/8.8.8.8 to {target}")
-        return True
+        ok = True
     except Exception as e:
         dlog("dns", f"could not write {target}: {e}", "WARN")
-        return False
+    etc = Path("/etc/resolv.conf")
+    try:
+        cur_etc = etc.read_text(encoding="utf-8") if etc.exists() else ""
+        if "1.1.1.1" not in cur_etc:
+            etc.write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n" + cur_etc, encoding="utf-8")
+            dlog("dns", f"wrote {etc}")
+    except Exception as e2:
+        dlog("dns", f"could not write /etc/resolv.conf: {e2}", "WARN")
+    return ok
 
 
 def rotate_warp(cfg):
@@ -989,6 +998,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:10px">
         <span class="switch"><input type="checkbox" id="sAutoUp"><label for="sAutoUp" style="margin:0">Auto-update on start (git pull)</label></span>
         <button class="ghost" onclick="doUpdate()">Update now</button>
+        <button class="ghost" onclick="doRestart()">Restart server</button>
         <span id="updResult" class="muted small"></span>
       </div>
       <div class="row" style="margin-top:12px"><button onclick="saveSettings()">Save</button><span class="muted small">Restart server to change port.</span></div>
@@ -1033,6 +1043,7 @@ function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";r
 
 async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("API Key created");refresh();}
 async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key deleted");refresh();}
+async function doRestart(){if(!confirm("Restart server now?"))return;try{await api("/api/restart",{method:"POST",body:JSON.stringify({})});toast("Restarting...");setTimeout(()=>location.reload(),2500);}catch(e){toast("Restart: "+e.message,false);}}
 async function doUpdate(){$("#updResult").textContent="Updating...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"up to date"):("Failed: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update failed",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Failed: "+e.message;}}
 async function doProbe(){$("#probeResult").textContent="Probing...";try{const r=await api("/api/probe");$("#probeResult").textContent=`backend=${r.backend} · ip=${r.ip} · warpRunning=${r.wireproxyRunning}`;}catch(e){$("#probeResult").textContent="Failed: "+e.message;}}
 async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();CFG.settings.autoUpdate=$("#sAutoUp").checked;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Saved (restart to change port)");refresh();}
@@ -1208,6 +1219,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(res, status=200 if res.get("ok") else 500)
         if path == "/api/update":
             return self.send_json(update_project())
+        if path == "/api/restart":
+            def _restart():
+                import time as _t
+                _t.sleep(0.5)
+                os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
+            threading.Thread(target=_restart, daemon=True).start()
+            return self.send_json({"ok": True, "note": "restarting..."})
         if path == "/v1/chat/completions":
             tok, err = self.require_token()
             if err:
