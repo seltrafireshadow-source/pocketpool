@@ -293,6 +293,7 @@ def hourly_cap_ok(cfg):
 _wireproxy = {"proc": None, "proxy_url": "", "conf_path": "", "lastError": ""}
 _wireproxy_lock = threading.Lock()
 _rotate_lock = threading.Lock()
+_last_rotate_at = 0.0
 
 
 def _random_port():
@@ -300,8 +301,17 @@ def _random_port():
 
 
 def generate_wireproxy_conf(profile_text, http_port, socks_port):
+    text = profile_text.rstrip()
+    try:
+        infos = socket.getaddrinfo("engage.cloudflareclient.com", 2408, 0, socket.SOCK_DGRAM)
+        ipv4 = [i[4][0] for i in infos if i[0] == socket.AF_INET]
+        host = ipv4[0] if ipv4 else infos[0][4][0]
+        text, _n = re.subn(r"(?m)^(Endpoint\s*=\s*)[^\s:\]]+", r"\g<1>" + host, text, count=1)
+        dlog("warp", f"pinned WARP endpoint to {host}")
+    except Exception as ex:
+        dlog("warp", f"endpoint resolve failed ({ex}); keeping hostname", "WARN")
     return (
-        profile_text.rstrip()
+        text
         + "\n\n[http]\nBindAddress = 127.0.0.1:%d\n\n[Socks5]\nBindAddress = 127.0.0.1:%d\n\n[Resolve]\nResolveStrategy = ipv6\n"
         % (http_port, socks_port)
     )
@@ -380,7 +390,7 @@ def _start_wireproxy_once(cfg, profile_text):
     ready = False
     exit_ip = ""
     import time as _t
-    for _attempt in range(15):
+    for _attempt in range(20):
         _t.sleep(1)
         if proc.poll() is not None:
             dlog("wireproxy", f"exited early rc={proc.poll()} attempt={_attempt+1}", "ERROR")
@@ -750,6 +760,15 @@ def rotate_identity(cfg, backend=None):
 def _rotate_identity_locked(cfg, backend=None):
     backend = backend or cfg["egress"].get("backend", "warp")
     dlog("rotate", f"start backend={backend} hourly={load_egress_state().get('hourlyCount')}/{cfg['egress'].get('maxRotationsPerHour')}")
+    global _last_rotate_at
+    _now = time.time()
+    if _now - _last_rotate_at < 20:
+        dlog("rotate", "cooldown: reusing current tunnel", "WARN")
+        _st = load_egress_state()
+        return {"ok": True, "backend": backend, "identity": _st.get("currentIdentity", ""), "skipped": True,
+                "state": {"hourlyCount": _st.get("hourlyCount", 0), "currentIdentity": _st.get("currentIdentity", ""),
+                          "currentExitIp": _st.get("currentExitIp", ""), "burnedIps": len(_st.get("burnedIps", []))}}
+    _last_rotate_at = _now
     if not hourly_cap_ok(cfg):
         return {"ok": False, "backend": backend, "error": "Cap rotasi per jam tercapai."}
 
@@ -908,7 +927,15 @@ def proxy_chat(handler, body):
 
     if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
         dlog("chat", "provider connect failed (status=0) -> rotating tunnel", "WARN")
-        rot = rotate_identity(cfg)
+        rot = {"ok": False}
+        try:
+            status, ctype, data = do_request()
+        except Exception:
+            pass
+        if status == 0:
+            rot = rotate_identity(cfg)
+        else:
+            rot = {"ok": True}
         if not rot.get("ok") and "already in progress" in str(rot.get("error", "")):
             for _ in range(40):
                 if not _rotate_lock.locked():
@@ -1173,6 +1200,32 @@ def handle_responses(handler, body, token_name):
                   "provider": provider["name"], "status": status, "stream": False})
 
 
+def _watchdog_loop(cfg):
+    _cycle = 0
+    while True:
+        time.sleep(30)
+        _cycle += 1
+        try:
+            if cfg["egress"].get("backend") != "warp":
+                continue
+            proxy = get_warp_proxy()
+            dead = not proxy
+            if proxy and _cycle % 2 == 0:
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                    req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "pocketpool"})
+                    _body = opener.open(req, timeout=6).read().decode("utf-8", "replace")
+                    if "warp=on" not in _body:
+                        dead = True
+                except Exception:
+                    dead = True
+            if dead:
+                dlog("watchdog", "tunnel unhealthy -> rotating", "WARN")
+                rotate_identity(cfg, "warp")
+        except Exception as ex:
+            dlog("watchdog", f"error: {ex}", "WARN")
+
+
 def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     """Relay SSE incrementally (headers dumped to a temp file, body streamed)."""
     import time as _t
@@ -1238,6 +1291,8 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                 pass
             _tries += 1
             dlog("chat", f"stream connect failed (status=0) try={_tries} -> rotating tunnel", "WARN")
+            if _tries == 1:
+                continue
             rot = rotate_identity(cfg)
             if not rot.get("ok") and "already in progress" in str(rot.get("error", "")):
                 for _ in range(40):
@@ -1759,6 +1814,7 @@ def main():
     if cfg["egress"].get("backend", "warp") == "warp":
         kill_stale_wireproxy(cfg)
         threading.Thread(target=lambda: rotate_identity(cfg, "warp"), daemon=True).start()  # warm-up WARP in background
+        threading.Thread(target=_watchdog_loop, args=(cfg,), daemon=True).start()
     host = args.host or cfg["settings"].get("host", "0.0.0.0")
     port = args.port or cfg["settings"].get("port", 8080)
     httpd = ThreadingHTTPServer((host, port), Handler)
