@@ -22,18 +22,21 @@ PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
 command -v curl >/dev/null 2>&1 || pkg install -y curl
 command -v proot >/dev/null 2>&1 || pkg install -y proot
 [ -f "$PREFIX/etc/tls/cert.pem" ] || pkg install -y ca-certificates
-if ! command -v curl-impersonate-chrome >/dev/null 2>&1; then
+# libc++ is required by the curl-impersonate Android binary (otherwise: CANNOT LINK EXECUTABLE)
+command -v libc++_shared.so >/dev/null 2>&1 || { [ -f "$PREFIX/lib/libc++_shared.so" ] || pkg install -y libc++; }
+mkdir -p "$HOME/.local/bin"
+if ! command -v curl-impersonate >/dev/null 2>&1; then
   echo "Downloading curl-impersonate (Android aarch64, browser TLS fingerprint) ..."
   curl -L -o ci.tar.gz "https://github.com/lexiforest/curl-impersonate/releases/latest/download/curl-impersonate-v2.5.0.aarch64-linux-android.tar.gz" \
     && mkdir -p ci_extract \
     && tar -xzf ci.tar.gz -C ci_extract \
+    && cp ci_extract/curl-impersonate "$HOME/.local/bin/curl-impersonate" \
     && cp ci_extract/curl_chrome151 "$HOME/.local/bin/curl_chrome151" \
     && cp ci_extract/curl_safari260 "$HOME/.local/bin/curl_safari260" \
-    && chmod +x "$HOME/.local/bin"/curl_chrome151 "$HOME/.local/bin"/curl_safari260 \
+    && chmod +x "$HOME/.local/bin/curl-impersonate" "$HOME/.local/bin/curl_chrome151" "$HOME/.local/bin/curl_safari260" \
     && rm -rf ci.tar.gz ci_extract \
     || echo "      (curl-impersonate download failed; continuing with plain curl)"
 fi
-mkdir -p "$HOME/.local/bin"
 ARCH="$(uname -m)"
 case "$ARCH" in
   aarch64|arm64) SUFFIX="arm64" ;;
