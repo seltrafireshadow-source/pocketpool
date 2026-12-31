@@ -18,4 +18,5 @@ fi
 # Pastikan ~/.local/bin (wgcf) ada di PATH kalau ada
 [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"
 
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 exec "$PY" server.py "$@"
