@@ -120,7 +120,8 @@ def _curl_bin():
         return _transport_override
     if _curl_bin_cache:
         return _curl_bin_cache[0]
-    for n in ("curl-impersonate", "curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
+    # wrapper scripts (curl_chrome151) pass --impersonate themselves; prefer them
+    for n in ("curl_chrome151", "curl-impersonate", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
         p = resolve_bin(n)
         if p:
             _curl_bin_cache.append(p)
@@ -1254,6 +1255,11 @@ def _watchdog_loop(cfg):
 _selftest = {"running": False, "results": [], "best": None, "startedAt": ""}
 
 
+def _is_impersonate(binary):
+    base = os.path.basename(binary or "").lower()
+    return any(k in base for k in ("impersonate", "chrome", "firefox", "safari", "edge"))
+
+
 def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeout=20):
     cmd = [binary, "-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
@@ -1294,22 +1300,28 @@ def run_selftest(cfg):
     payload = json.dumps({"model": (provider.get("models") or ["big-pickle"])[0], "max_tokens": 8,
                           "messages": [{"role": "user", "content": "Reply with OK"}]})
     bins = []
-    for n in ("curl-impersonate", "curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
+    for n in ("curl_chrome151", "curl-impersonate", "curl_chrome150", "curl-impersonate-chrome", "curl"):
         p = resolve_bin(n)
-        if p and p not in bins and "/curl-impersonate" != p[-17:]:
+        if p and p not in bins and os.path.exists(p):
             bins.append(p)
-    # wrapper scripts (curl_chrome151 etc.) need the real binary beside them; prefer the binary alone
-    if any(b.endswith("/curl-impersonate") for b in bins):
-        bins = [b for b in bins if b.endswith("/curl-impersonate")] + [b for b in bins if not b.endswith("/curl-impersonate")]
     combos = []
     for route in ("warp", "direct"):
         if route == "warp":
-            rotate_identity(cfg, "warp")
-            if not get_warp_proxy():
+            # make sure the tunnel is healthy before testing the warp route
+            proxy = get_warp_proxy()
+            if not proxy:
+                rotate_identity(cfg, "warp")
+                for _wait in range(12):
+                    time.sleep(2)
+                    proxy = get_warp_proxy()
+                    if proxy:
+                        break
+            if not proxy:
                 _selftest["results"].append({"combo": "warp", "status": 0, "ms": 0, "body": "", "err": "tunnel not up"})
+                dlog("selftest", "warp route skipped: tunnel not up", "WARN")
                 continue
         for b in bins:
-            hprofiles = ["opencode", "none"] if "impersonate" in b else ["opencode"]
+            hprofiles = ["opencode", "none"] if _is_impersonate(b) else ["opencode"]
             for hp in hprofiles:
                 combos.append((route, b, hp, True))
         if route == "direct" and bins:
