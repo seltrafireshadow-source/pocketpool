@@ -92,6 +92,23 @@ def gen_token():
     return "tal_" + secrets.token_urlsafe(24)
 
 
+_curl_bin_cache = []
+
+
+def _curl_bin():
+    """Prefer a curl-impersonate wrapper (browser TLS fingerprint) if installed."""
+    if _curl_bin_cache:
+        return _curl_bin_cache[0]
+    found = None
+    for n in ("curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl-impersonate", "curl"):
+        found = resolve_bin(n)
+        if found:
+            break
+    _curl_bin_cache.append(found or "curl")
+    dlog("provider", f"transport binary: {_curl_bin_cache[0]}")
+    return _curl_bin_cache[0]
+
+
 def gen_id():
     return secrets.token_hex(6)
 
@@ -814,7 +831,7 @@ def call_provider(provider, body, timeout=None):
     url = base + "/chat/completions"
     payload = json.dumps(body)
     to = int(timeout or provider.get("timeout", 120))
-    cmd = ["curl", "-sS", "-X", "POST", url,
+    cmd = [_curl_bin(), "-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "-H", "Accept: application/json",
            "-H", "User-Agent: opencode/stable/2.3.0/cli",
@@ -1171,7 +1188,7 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     _tries = 0
     while True:
         warp_proxy = get_warp_proxy()
-        cmd = ["curl", "-sS", "-N", "-X", "POST", url,
+        cmd = [_curl_bin(), "-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
                "-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli",
                "--connect-timeout", "15", "--max-time", str(to + 10),
