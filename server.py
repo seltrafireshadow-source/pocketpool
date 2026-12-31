@@ -146,7 +146,11 @@ def _curl_prefix(binary=None):
     b = binary or _curl_bin()
     base = os.path.basename(b).lower()
     if base.startswith("curl_chrome"):
-        # wrapper script: needs a POSIX sh (Termux has $PREFIX/bin/sh, not /bin/sh)
+        # wrapper script (shebang /bin/sh breaks on Termux): prefer the real binary beside it
+        real = os.path.join(os.path.dirname(b), "curl-impersonate")
+        if os.path.exists(real):
+            ver = base[len("curl_chrome"):] or "151"
+            return [real, "--impersonate", "chrome" + ver]
         return ["sh", b]
     if "impersonate" in base:
         return [b, "--impersonate", "chrome151"]
@@ -992,11 +996,13 @@ def call_provider(provider, body, timeout=None):
         raise RuntimeError("request provider timeout")
 
     raw = r.stdout or ""
-    status = 200
+    status = 0
     m = re.search(r"---LARPSTATUS:(\d+)---", raw)
     if m:
         status = int(m.group(1))
         raw = raw[: m.start()] + raw[m.end():]
+    if status == 0:
+        dlog("provider", f"curl failed rc={r.returncode} cmd={cmd[:3]} stderr={((r.stderr or '').strip()[-200:])!r} stdout={raw[:80]!r}", "WARN")
     # split headers & body (-D - prints headers before body)
     sep = raw.find("\r\n\r\n")
     if sep != -1:
@@ -1656,6 +1662,16 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         _cm = re.search(rb"(?im)^content-type:\s*([^\r\n]+)", head)
         if _cm:
             ctype = _cm.group(1).decode(errors="replace").strip().split(";")[0]
+        if status == 0:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                _err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()[-200:]
+            except Exception:
+                _err = ""
+            dlog("provider", f"stream connect failed status=0 cmd={cmd[:3]} stderr={_err!r}", "WARN")
         if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
             try:
                 proc.kill()
