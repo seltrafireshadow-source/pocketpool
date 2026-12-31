@@ -13,6 +13,7 @@ Dashboard: http://localhost:8080
 """
 
 import json
+import os
 import re
 import secrets
 import socket
@@ -31,6 +32,7 @@ BRAND = "PocketPool"  # nama brand tetap, tidak diubah oleh pengguna
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 STATE_FILE = BASE_DIR / "egress-state.json"
+DEBUG_FILE = BASE_DIR / "debug.log"
 
 # --------------------------------------------------------------------------
 # Konfigurasi default — HANYA OpenCode Free
@@ -196,6 +198,25 @@ def log_activity(entry):
         del _activity[0: len(_activity) - 200]
 
 
+_debug_mem = []
+_debug_lock = threading.Lock()
+
+
+def dlog(comp, msg, level="INFO"):
+    """Detailed debug log -> debug.log + in-memory buffer (GET /api/debug)."""
+    line = f"[{now_iso()}] [{level}] [{comp}] {msg}"
+    with _debug_lock:
+        _debug_mem.append(line)
+        if len(_debug_mem) > 500:
+            del _debug_mem[:-500]
+    try:
+        with open(DEBUG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    return line
+
+
 # --------------------------------------------------------------------------
 # Egress engine / network routing
 # --------------------------------------------------------------------------
@@ -251,7 +272,7 @@ def hourly_cap_ok(cfg):
 
 
 # --- wireproxy (WARP tunnel -> local HTTP proxy) ---
-_wireproxy = {"proc": None, "proxy_url": "", "conf_path": ""}
+_wireproxy = {"proc": None, "proxy_url": "", "conf_path": "", "lastError": ""}
 _wireproxy_lock = threading.Lock()
 
 
@@ -260,10 +281,9 @@ def _random_port():
 
 
 def generate_wireproxy_conf(profile_text, http_port, socks_port):
-    """Tambahkan bagian [HTTP] & [Socks5] ke profil WireGuard wgcf."""
     return (
         profile_text.rstrip()
-        + "\n\n[HTTP]\nBindInterface = 127.0.0.1\nBindPort = %d\n\n[Socks5]\nBindInterface = 127.0.0.1\nBindPort = %d\n"
+        + "\n\n[http]\nBindAddress = 127.0.0.1:%d\n\n[Socks5]\nBindAddress = 127.0.0.1:%d\n"
         % (http_port, socks_port)
     )
 
@@ -300,10 +320,21 @@ def start_wireproxy(cfg, profile_text):
     socks_port = _random_port()
     conf_path = data_dir / "wireproxy.conf"
     conf_path.write_text(generate_wireproxy_conf(profile_text, http_port, socks_port), encoding="utf-8")
+    # config test first (catches bad config before spawning)
+    try:
+        ct = subprocess.run([wireproxy_bin, "-c", str(conf_path), "-n"], capture_output=True, text=True, timeout=15)
+        dlog("wireproxy", f"configtest rc={ct.returncode} out={((ct.stdout or '') + (ct.stderr or ''))[-300:]!r}")
+        if ct.returncode != 0:
+            msg = ((ct.stderr or ct.stdout or "wireproxy config invalid")[-300:]).strip()
+            _wireproxy["lastError"] = msg
+            return {"ok": False, "error": msg}
+    except Exception as ex:
+        dlog("wireproxy", f"configtest failed: {ex}", "WARN")
     log_path = data_dir / "wireproxy.log"
     try:
         lf = open(log_path, "w")
         proc = subprocess.Popen([wireproxy_bin, "-c", str(conf_path)], stdout=lf, stderr=lf)
+        dlog("wireproxy", f"started bin={wireproxy_bin} pid={proc.pid} http=127.0.0.1:{http_port} conf={conf_path}")
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
 
@@ -317,9 +348,10 @@ def start_wireproxy(cfg, profile_text):
     ready = False
     exit_ip = ""
     import time as _t
-    for _ in range(15):
+    for _attempt in range(15):
         _t.sleep(1)
         if proc.poll() is not None:
+            dlog("wireproxy", f"exited early rc={proc.poll()} attempt={_attempt+1}", "ERROR")
             break
         try:
             opener = urllib.request.build_opener(
@@ -354,6 +386,43 @@ def get_warp_proxy():
     return ""
 
 
+def build_diagnostics(cfg):
+    st = load_egress_state()
+    dd = egress_data_dir(cfg)
+
+    def fstat(p):
+        try:
+            return {"exists": p.exists(), "size": (p.stat().st_size if p.exists() else 0)}
+        except Exception:
+            return {"exists": False, "size": 0}
+
+    profile, conf, logp, acct = dd / "wgcf-profile.conf", dd / "wireproxy.conf", dd / "wireproxy.log", dd / "wgcf-account.toml"
+    logtail = []
+    try:
+        if logp.exists():
+            logtail = logp.read_text(errors="replace").strip().splitlines()[-10:]
+    except Exception:
+        pass
+    proc = _wireproxy.get("proc")
+    return {
+        "backend": cfg["egress"].get("backend"), "mode": cfg["egress"].get("rotateMode"),
+        "ip": probe_exit_ip(), "storedExitIp": st.get("currentExitIp"),
+        "wgcf": resolve_bin(cfg["egress"].get("wgcfBin") or "wgcf"),
+        "wireproxyBin": resolve_bin(cfg["egress"].get("wireproxyBin") or "wireproxy"),
+        "wireproxyRunning": bool(get_warp_proxy()),
+        "wireproxyPid": (proc.pid if proc else None),
+        "wireproxyPoll": (proc.poll() if proc else None),
+        "wireproxyProxy": _wireproxy.get("proxy_url", ""),
+        "wireproxyError": _wireproxy.get("lastError", ""),
+        "dataDir": str(dd), "profile": fstat(profile), "account": fstat(acct),
+        "conf": fstat(conf), "wireproxyLogFile": fstat(logp), "wireproxyLogTail": logtail,
+        "confFiles": [p.name for p in dd.glob("*.conf")] if dd.exists() else [],
+        "egress": {"hourlyCount": st.get("hourlyCount"), "cap": cfg["egress"].get("maxRotationsPerHour"),
+                   "burned": len(st.get("burnedIps", [])), "rotations": len(st.get("rotations", [])),
+                   "requests": st.get("usage", {}).get("requests")},
+    }
+
+
 def rotate_warp(cfg):
     e = cfg["egress"]
     wgcf = resolve_bin(e.get("wgcfBin") or "wgcf")
@@ -371,10 +440,28 @@ def rotate_warp(cfg):
 
     acct = data_dir / "wgcf-account.toml"
     profile_path = data_dir / "wgcf-profile.conf"
+    bak = data_dir / "wgcf-account.toml.bak"
+    if acct.exists():
+        try:
+            if bak.exists():
+                bak.unlink()
+            acct.rename(bak)
+            dlog("warp", "moved previous account aside (fresh registration for rotation)")
+        except Exception as ex:
+            dlog("warp", f"could not move account aside: {ex}", "WARN")
     try:
         r = subprocess.run([wgcf, "register", "--accept-tos"], capture_output=True, text=True, timeout=90, cwd=str(data_dir))
-        if r.returncode != 0 or not profile_path.exists():
-            subprocess.run([wgcf, "generate"], capture_output=True, text=True, timeout=60, cwd=str(data_dir))
+        dlog("warp", f"register(fresh) rc={r.returncode} out={((r.stderr or '') + (r.stdout or ''))[-300:]!r}")
+        if r.returncode != 0 and bak.exists():
+            try:
+                if acct.exists():
+                    acct.unlink()
+                bak.rename(acct)
+                dlog("warp", "fresh register failed; restored previous account", "WARN")
+            except Exception as ex:
+                dlog("warp", f"restore failed: {ex}", "ERROR")
+        g = subprocess.run([wgcf, "generate"], capture_output=True, text=True, timeout=60, cwd=str(data_dir))
+        dlog("warp", f"generate rc={g.returncode} out={((g.stderr or '') + (g.stdout or ''))[-300:]!r}")
     except subprocess.TimeoutExpired:
         return {"ok": False, "backend": "warp", "error": "wgcf register timeout"}
     except Exception as ex:
@@ -395,11 +482,36 @@ def rotate_warp(cfg):
         profile_text = profile_path.read_text(encoding="utf-8")
     except Exception:
         profile_text = ""
+    if not profile_text:
+        # fall back: any .conf with an [Interface] section in the data dir
+        for cand in sorted(data_dir.glob("*.conf")):
+            try:
+                txt = cand.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            if "[Interface]" in txt:
+                profile_text = txt
+                dlog("warp", f"wgcf-profile.conf missing; using {cand.name} ({len(txt)} bytes)", "WARN")
+                break
+    profile_state = f"len={len(profile_text)} acct={acct.exists()} profile={profile_path.exists()}"
+    dlog("warp", f"profile check: {profile_state}; dir={[p.name for p in data_dir.glob('*')]}")
     if profile_text:
         wp = start_wireproxy(cfg, profile_text)
         res["wireproxy"] = wp
         if wp.get("ok") and wp.get("exit_ip"):
             res["exitIp"] = wp["exit_ip"]
+        if not wp.get("ok"):
+            res["ok"] = False
+            res["error"] = wp.get("error", "wireproxy failed")
+        elif not get_warp_proxy():
+            tail = _wireproxy.get("lastError", "")
+            res["ok"] = False
+            res["error"] = "wireproxy exited (tunnel not running): " + (tail or "see debug.log")
+            dlog("warp", f"wireproxy not running after start: {tail!r}", "ERROR")
+    else:
+        dlog("warp", "no usable profile found; rotation did NOT change IP", "ERROR")
+        res["ok"] = False
+        res["error"] = "wgcf profile not found (register/generate failed; see debug.log)"
     return res
 
 
@@ -463,6 +575,7 @@ def rotate_tor(cfg):
 
 def rotate_identity(cfg, backend=None):
     backend = backend or cfg["egress"].get("backend", "warp")
+    dlog("rotate", f"start backend={backend} hourly={load_egress_state().get('hourlyCount')}/{cfg['egress'].get('maxRotationsPerHour')}")
     if not hourly_cap_ok(cfg):
         return {"ok": False, "backend": backend, "error": "Cap rotasi per jam tercapai."}
 
@@ -499,6 +612,7 @@ def rotate_identity(cfg, backend=None):
         if len(st["rotations"]) > 100:
             st["rotations"] = st["rotations"][-100:]
         save_egress_state()
+    dlog("rotate", f"result ok={res.get('ok')} identity={res.get('identity','')} exit={res.get('exitIp','')} err={res.get('error','')}")
     res["state"] = {"hourlyCount": st.get("hourlyCount", 0), "currentIdentity": st.get("currentIdentity", ""),
                     "currentExitIp": st.get("currentExitIp", ""), "burnedIps": len(st.get("burnedIps", []))}
     return res
@@ -555,6 +669,7 @@ def call_provider(provider, body, timeout=None):
     warp_proxy = get_warp_proxy()
     if warp_proxy:
         cmd += ["-x", warp_proxy]
+    dlog("provider", f"POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20)
     except FileNotFoundError:
@@ -582,6 +697,7 @@ def call_provider(provider, body, timeout=None):
     cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", header_txt)
     if cm:
         ctype = cm.group(1).strip().split(";")[0]
+    dlog("provider", f"resp status={status} ctype={ctype} bytes={len(body_txt)}", "WARN" if status >= 400 else "INFO")
     return status, ctype, body_txt.encode("utf-8")
 
 
@@ -600,6 +716,7 @@ def proxy_chat(handler, body):
     st = load_egress_state()
     st["usage"]["requests"] = st["usage"].get("requests", 0) + 1
     save_egress_state()
+    dlog("chat", f"req token={body.get('_tokenName','?')} model={body.get('model')} provider={provider['name']} stream={bool(body.get('stream'))}")
 
     def do_request():
         return call_provider(provider, body)
@@ -612,6 +729,7 @@ def proxy_chat(handler, body):
 
     # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
     if cfg["egress"].get("rotateMode", "auto") == "auto" and detect_limit_error(status, data.decode("utf-8", "replace")):
+        dlog("chat", f"LIMIT detected (status={status}) -> rotating", "WARN")
         rot = rotate_identity(cfg)
         if rot.get("ok") and cfg["egress"].get("resumeAfterRotation", True):
             try:
@@ -798,6 +916,11 @@ HTML = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Simpan egress</button></div>
     </div>
     <div class="card">
+      <h2>Debug log</h2>
+      <div class="row"><button class="ghost" onclick="doDebug()">Refresh debug</button><button class="danger" onclick="clearDebug()">Clear log</button></div>
+      <pre id="dbgPre" style="background:#0f1524;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11px;overflow:auto;max-height:300px;white-space:pre-wrap;margin-top:10px">Press Refresh debug.</pre>
+    </div>
+    <div class="card">
       <h2>Rotation history</h2>
       <table id="tblRot"><thead><tr><th>Time</th><th>Backend</th><th>New identity</th><th>Result</th></tr></thead><tbody></tbody></table>
     </div>
@@ -880,6 +1003,8 @@ async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotat
 async function doResetRotate(){if(!confirm("Reset counters + rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counters reset. Rotation: <b>"+(r.rotation?.ok?"OK":"FAILED")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 async function doRotate(){if(!confirm("Rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"FAILED")+"</b> — "+(r.identity||r.error||"");toast("Rotation done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 
+async function doDebug(){$("#dbgPre").textContent="Loading...";try{const r=await api("/api/debug");$("#dbgPre").textContent=(r.log||[]).join("\n")||"(empty log)";}catch(e){$("#dbgPre").textContent="Failed: "+e.message;}}
+async function clearDebug(){if(!confirm("Clear debug log?"))return;await api("/api/debug/clear",{method:"POST",body:JSON.stringify({})});doDebug();}
 document.querySelectorAll(".tab").forEach(t=>{t.onclick=()=>{document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));t.classList.add("active");["dash","egress","tokens","settings"].forEach(n=>{$("#tab-"+n).classList.toggle("hidden",n!==t.dataset.tab);});};});
 refresh().catch(e=>toast("Failed to load: "+e.message,false));
 setInterval(refresh,15000);
@@ -968,22 +1093,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/egress/history":
             st = load_egress_state()
             return self.send_json({"rotations": st.get("rotations", []), "burnedIps": st.get("burnedIps", [])})
+        if path == "/api/debug":
+            cfg = load_config()
+            diag = build_diagnostics(cfg)
+            diag["logFile"] = str(DEBUG_FILE)
+            diag["log"] = list(_debug_mem[-250:])
+            return self.send_json(diag)
         if path == "/api/probe":
             cfg = load_config()
-            st = load_egress_state()
-            log = ""
-            try:
-                lp = egress_data_dir(cfg) / "wireproxy.log"
-                if lp.exists():
-                    log = " | ".join(lp.read_text(errors="replace").strip().splitlines()[-3:])
-            except Exception:
-                pass
-            return self.send_json({"backend": cfg["egress"].get("backend"), "ip": probe_exit_ip(),
-                                   "storedExitIp": st.get("currentExitIp"), "wireproxyRunning": bool(get_warp_proxy()),
-                                   "wgcfFound": bool(resolve_bin(cfg["egress"].get("wgcfBin") or "wgcf")),
-                                   "wireproxyFound": bool(resolve_bin(cfg["egress"].get("wireproxyBin") or "wireproxy")),
-                                   "wireproxyLog": log,
-                                   "wireproxyError": _wireproxy.get("lastError", "")})
+            diag = build_diagnostics(cfg)
+            diag["wgcfFound"] = bool(diag["wgcf"])
+            diag["wireproxyFound"] = bool(diag["wireproxyBin"])
+            diag["wireproxyLog"] = " | ".join(diag.get("wireproxyLogTail", [])[-3:])
+            return self.send_json(diag)
         if path == "/v1/models":
             cfg = load_config()
             models = []
@@ -1031,6 +1153,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "provider": p["name"], "reply": reply.strip()})
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)}, status=502)
+        if path == "/api/debug/clear":
+            with _debug_lock:
+                _debug_mem.clear()
+            try:
+                DEBUG_FILE.write_text("", encoding="utf-8")
+            except Exception:
+                pass
+            dlog("debug", "log cleared")
+            return self.send_json({"ok": True})
         if path == "/api/reset":
             cfg = load_config()
             return self.send_json(reset_and_rotate(cfg, self.read_json().get("backend")))
@@ -1075,6 +1206,7 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config()
+    dlog("main", f"{BRAND} v{VERSION} backend={cfg['egress'].get('backend')} wgcf={resolve_bin(cfg['egress'].get('wgcfBin') or 'wgcf')} wireproxy={resolve_bin(cfg['egress'].get('wireproxyBin') or 'wireproxy')} dataDir={egress_data_dir(cfg)}")
     if cfg["settings"].get("autoUpdate", True):
         u = update_project()
         if u.get("ok") and u.get("changed"):
