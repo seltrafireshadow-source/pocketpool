@@ -316,8 +316,9 @@ def start_wireproxy(cfg, profile_text):
 
     stop_wireproxy()
     data_dir = egress_data_dir(cfg)
-    http_port = _random_port()
-    socks_port = _random_port()
+    kill_stale_wireproxy(cfg)
+    http_port = _free_port()
+    socks_port = _free_port()
     conf_path = data_dir / "wireproxy.conf"
     conf_path.write_text(generate_wireproxy_conf(profile_text, http_port, socks_port), encoding="utf-8")
     # config test first (catches bad config before spawning)
@@ -506,6 +507,24 @@ def _go_env():
         env["SSL_CERT_FILE"] = ca
     env.setdefault("SSL_CERT_DIR", "")
     return env
+
+
+def _free_port():
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+def kill_stale_wireproxy(cfg):
+    try:
+        pat = str(egress_data_dir(cfg) / "wireproxy.conf")
+        subprocess.run(["pkill", "-f", pat], capture_output=True, timeout=10)
+        dlog("wireproxy", f"killed stale wireproxy processes ({pat})")
+    except Exception as e:
+        dlog("wireproxy", f"stale wireproxy cleanup skipped: {e}", "WARN")
 
 
 def _register_via_proot(wgcf, data_dir):
@@ -1335,6 +1354,7 @@ def main():
         if u.get("ok") and u.get("changed"):
             print(f"  [update] {u['before']} -> {u['after']}")
     if cfg["egress"].get("backend", "warp") == "warp":
+        kill_stale_wireproxy(cfg)
         threading.Thread(target=lambda: rotate_identity(cfg, "warp"), daemon=True).start()  # warm-up WARP in background
     host = args.host or cfg["settings"].get("host", "0.0.0.0")
     port = args.port or cfg["settings"].get("port", 8080)
