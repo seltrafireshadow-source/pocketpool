@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
-#  Termux AI Lite — one-time setup for Termux
-#  Pasang Python + wgcf + wireproxy (WARP) sekali saja.
-#  Jalankan:  bash install.sh
+#  PocketPool — one-time setup for Termux
+#  Installs Python + wgcf + wireproxy (WARP) once.
+#  Run:  bash install.sh
 # ============================================================
 set -e
 cd "$(dirname "$0")"
