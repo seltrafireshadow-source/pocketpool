@@ -96,6 +96,22 @@ _transport_override = None
 _force_ipv6 = True
 _header_profile = "opencode"
 _curl_bin_cache = []
+_curl_env_cache = []
+
+
+def _curl_env():
+    """LD_LIBRARY_PATH with Termux libdir so curl-impersonate finds libc++_shared.so."""
+    if _curl_env_cache:
+        return _curl_env_cache[0]
+    env = None
+    for cand in (os.environ.get("PREFIX", ""), "/data/data/com.termux/files/usr", "/usr/local/lib", "/usr/lib"):
+        lib = os.path.join(cand, "lib") if cand else ""
+        if lib and os.path.isdir(lib):
+            env = os.environ.copy()
+            env["LD_LIBRARY_PATH"] = lib + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+            break
+    _curl_env_cache.append(env)
+    return env
 
 
 def _curl_bin():
@@ -104,14 +120,16 @@ def _curl_bin():
         return _transport_override
     if _curl_bin_cache:
         return _curl_bin_cache[0]
-    found = None
-    for n in ("curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl-impersonate", "curl"):
-        found = resolve_bin(n)
-        if found:
-            break
-    _curl_bin_cache.append(found or "curl")
-    dlog("provider", f"transport binary: {_curl_bin_cache[0]}")
-    return _curl_bin_cache[0]
+    for n in ("curl-impersonate", "curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
+        p = resolve_bin(n)
+        if p:
+            _curl_bin_cache.append(p)
+            dlog("provider", f"transport binary: {p}")
+            return p
+    _curl_bin_cache.append("curl")
+    dlog("provider", "transport binary: curl")
+    return "curl"
+
 
 
 def gen_id():
@@ -874,7 +892,7 @@ def call_provider(provider, body, timeout=None):
             cmd += ["-6"]
     dlog("provider", f"POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=to + 20, env=_curl_env())
     except FileNotFoundError:
         raise RuntimeError("curl not found. Run: pkg install curl")
     except subprocess.TimeoutExpired:
@@ -1249,7 +1267,7 @@ def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeou
         cmd += ["-6"]
     t0 = time.time()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10, env=_curl_env())
         raw = r.stdout or ""
         status = 0
         body = raw
@@ -1276,10 +1294,13 @@ def run_selftest(cfg):
     payload = json.dumps({"model": (provider.get("models") or ["big-pickle"])[0], "max_tokens": 8,
                           "messages": [{"role": "user", "content": "Reply with OK"}]})
     bins = []
-    for n in ("curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
+    for n in ("curl-impersonate", "curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
         p = resolve_bin(n)
-        if p and p not in bins:
+        if p and p not in bins and "/curl-impersonate" != p[-17:]:
             bins.append(p)
+    # wrapper scripts (curl_chrome151 etc.) need the real binary beside them; prefer the binary alone
+    if any(b.endswith("/curl-impersonate") for b in bins):
+        bins = [b for b in bins if b.endswith("/curl-impersonate")] + [b for b in bins if not b.endswith("/curl-impersonate")]
     combos = []
     for route in ("warp", "direct"):
         if route == "warp":
@@ -1347,7 +1368,7 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                 cmd += ["-6"]
         dlog("provider", f"STREAM POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_curl_env())
         except FileNotFoundError:
             handler.send_json({"error": {"message": "curl not found. Run: pkg install curl"}}, status=502)
             return
