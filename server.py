@@ -506,7 +506,8 @@ def detect_limit_error(status, body_text):
         return True
     t = (body_text or "").lower()
     keys = ["shared-pool-limit", "free-limit", "free_limit", "freeusage", "rate limit", "ratelimit",
-            "quota", "usage limit", "limit reached", "too many requests"]
+            "quota", "usage limit", "limit reached", "too many requests", "free usage limit",
+            "connect a provider", "subscribe to opencode", "switch models"]
     return any(k in t for k in keys)
 
 
@@ -732,9 +733,11 @@ HTML = r"""<!DOCTYPE html>
       <h2>Network &amp; Routing</h2>
       <p class="muted small">Route requests through WARP/Tor for stable connections. Rotating the network identity keeps connections reliable.</p>
       <div class="row" style="margin-top:10px">
-        <button class="ok" onclick="doResetRotate()">Reset &amp; Rotate sekarang</button>
-        <button class="ghost" onclick="doRotate()">Rotate saja</button>
+        <button class="ok" onclick="doResetRotate()">Reset &amp; Rotate now</button>
+        <button class="ghost" onclick="doRotate()">Rotate only</button>
+        <button class="ghost" onclick="doProbe()">Test connection</button>
         <button class="ghost" onclick="refreshEgress()">Refresh</button>
+        <span id="probeResult" class="muted small"></span>
       </div>
       <p id="egressResult" class="muted small"></p>
     </div>
@@ -850,6 +853,7 @@ function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";r
 async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("API Key created");refresh();}
 async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key deleted");refresh();}
 async function doUpdate(){$("#updResult").textContent="Updating...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"up to date"):("Failed: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update failed",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Failed: "+e.message;}}
+async function doProbe(){$("#probeResult").textContent="Probing...";try{const r=await api("/api/probe");$("#probeResult").textContent=`backend=${r.backend} · ip=${r.ip} · warpRunning=${r.wireproxyRunning}`;}catch(e){$("#probeResult").textContent="Failed: "+e.message;}}
 async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();CFG.settings.autoUpdate=$("#sAutoUp").checked;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Saved (restart to change port)");refresh();}
 async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress saved");refreshEgress();}
 async function doResetRotate(){if(!confirm("Reset counters + rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counters reset. Rotation: <b>"+(r.rotation?.ok?"OK":"FAILED")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
@@ -943,6 +947,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/egress/history":
             st = load_egress_state()
             return self.send_json({"rotations": st.get("rotations", []), "burnedIps": st.get("burnedIps", [])})
+        if path == "/api/probe":
+            cfg = load_config()
+            st = load_egress_state()
+            return self.send_json({"backend": cfg["egress"].get("backend"), "ip": probe_exit_ip(),
+                                   "storedExitIp": st.get("currentExitIp"), "wireproxyRunning": bool(get_warp_proxy())})
         if path == "/v1/models":
             cfg = load_config()
             models = []
@@ -1038,6 +1047,11 @@ def main():
         u = update_project()
         if u.get("ok") and u.get("changed"):
             print(f"  [update] {u['before']} -> {u['after']}")
+    if cfg["egress"].get("backend", "warp") == "warp":
+        try:
+            rotate_identity(cfg, "warp")  # warm-up: bring the WARP tunnel up before the first request
+        except Exception:
+            pass
     host = args.host or cfg["settings"].get("host", "0.0.0.0")
     port = args.port or cfg["settings"].get("port", 8080)
     httpd = ThreadingHTTPServer((host, port), Handler)
