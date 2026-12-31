@@ -890,6 +890,12 @@ def proxy_chat(handler, body):
     if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
         dlog("chat", "provider connect failed (status=0) -> rotating tunnel", "WARN")
         rot = rotate_identity(cfg)
+        if not rot.get("ok") and "already in progress" in str(rot.get("error", "")):
+            for _ in range(40):
+                if not _rotate_lock.locked():
+                    break
+                time.sleep(0.5)
+            rot = {"ok": True}
         if rot.get("ok"):
             try:
                 status, ctype, data = do_request()
@@ -907,6 +913,9 @@ def proxy_chat(handler, body):
                 handler.send_json({"error": {"message": f"Failed after rotate: {e}"}}, status=502)
                 return
 
+    if status == 0:
+        handler.send_json({"error": {"message": "Provider connection failed via tunnel"}}, status=502)
+        return
     try:
         handler.send_response(status)
         handler.send_header("Content-Type", ctype)
@@ -1157,6 +1166,7 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     else:
         auth = None
     retried = False
+    _tries = 0
     while True:
         warp_proxy = get_warp_proxy()
         cmd = ["curl", "-sS", "-N", "-X", "POST", url,
@@ -1201,14 +1211,21 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         _cm = re.search(rb"(?im)^content-type:\s*([^\r\n]+)", head)
         if _cm:
             ctype = _cm.group(1).decode(errors="replace").strip().split(";")[0]
-        if status == 0 and not retried and cfg["egress"].get("backend") not in (None, "none"):
-            retried = True
+        if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
             try:
                 proc.kill()
             except Exception:
                 pass
-            dlog("chat", "stream connect failed (status=0) -> rotating tunnel", "WARN")
-            if rotate_identity(cfg).get("ok"):
+            _tries += 1
+            dlog("chat", f"stream connect failed (status=0) try={_tries} -> rotating tunnel", "WARN")
+            rot = rotate_identity(cfg)
+            if not rot.get("ok") and "already in progress" in str(rot.get("error", "")):
+                for _ in range(40):
+                    if not _rotate_lock.locked():
+                        break
+                    _t.sleep(0.5)
+                rot = {"ok": True}
+            if rot.get("ok") and _tries <= 3:
                 continue
             handler.send_json({"error": {"message": "Provider connection failed via tunnel"}}, status=502)
             return
