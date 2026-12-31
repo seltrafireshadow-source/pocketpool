@@ -1,4 +1,4 @@
-# config & state lokal (jangan di-commit — bisa berisi token)
+# Local config & state (never commit — may contain tokens)
 config.json
 egress-state.json
 debug.log
