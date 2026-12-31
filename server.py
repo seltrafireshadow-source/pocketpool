@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -274,6 +275,7 @@ def hourly_cap_ok(cfg):
 # --- wireproxy (WARP tunnel -> local HTTP proxy) ---
 _wireproxy = {"proc": None, "proxy_url": "", "conf_path": "", "lastError": ""}
 _wireproxy_lock = threading.Lock()
+_rotate_lock = threading.Lock()
 
 
 def _random_port():
@@ -302,6 +304,18 @@ def stop_wireproxy():
 
 
 def start_wireproxy(cfg, profile_text):
+    res = {"ok": False, "error": "wireproxy failed"}
+    for _attempt in range(3):
+        res = _start_wireproxy_once(cfg, profile_text)
+        if res.get("ok") and get_warp_proxy():
+            return res
+        dlog("wireproxy", f"attempt {_attempt + 1} failed (ok={res.get('ok')}); retrying", "WARN")
+        time.sleep(1)
+        kill_stale_wireproxy(cfg)
+    return res
+
+
+def _start_wireproxy_once(cfg, profile_text):
     """Jalankan wireproxy dengan profil wgcf -> HTTP proxy lokal (exit IP WARP)."""
     e = cfg["egress"]
     wireproxy_bin = resolve_bin(e.get("wireproxyBin") or "wireproxy")
@@ -707,6 +721,16 @@ def rotate_tor(cfg):
 
 
 def rotate_identity(cfg, backend=None):
+    if not _rotate_lock.acquire(blocking=False):
+        dlog("rotate", "another rotation in progress; skipping", "WARN")
+        return {"ok": False, "backend": backend or cfg["egress"].get("backend", "warp"), "error": "rotation already in progress"}
+    try:
+        return _rotate_identity_locked(cfg, backend)
+    finally:
+        _rotate_lock.release()
+
+
+def _rotate_identity_locked(cfg, backend=None):
     backend = backend or cfg["egress"].get("backend", "warp")
     dlog("rotate", f"start backend={backend} hourly={load_egress_state().get('hourlyCount')}/{cfg['egress'].get('maxRotationsPerHour')}")
     if not hourly_cap_ok(cfg):
