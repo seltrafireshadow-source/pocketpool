@@ -28,7 +28,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 BRAND = "PocketPool"  # fixed brand, never changed by the user
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -53,6 +53,15 @@ DEFAULT_CONFIG = {
             "apiKey": "",  # free models need no API key
             "models": ["big-pickle", "deepseek-v4.1-flash-free", "beam-free"],
             "isDefault": True,
+            "timeout": 120,
+        },
+        {
+            "name": "Kilo Free",
+            "baseUrl": "https://api.kilo.ai/api/gateway",
+            "apiKey": "",  # keyless free pool, separate from the shared OpenCode pool
+            "models": ["kilo-auto/free"],
+            "isDefault": False,
+            "fallback": True,
             "timeout": 120,
         },
     ],
@@ -179,6 +188,11 @@ def load_config():
                 cfg.update(data)
                 cfg["settings"] = {**DEFAULT_CONFIG["settings"], **data.get("settings", {})}
                 cfg["egress"] = {**DEFAULT_CONFIG["egress"], **data.get("egress", {})}
+                # Providers added in newer versions (e.g. Kilo Free fallback) are appended once
+                have = {p.get("name") for p in cfg.get("providers", [])}
+                for dp in DEFAULT_CONFIG["providers"]:
+                    if dp["name"] not in have:
+                        cfg.setdefault("providers", []).append(dp)
                 _config = cfg
                 return _config
             except Exception as e:
@@ -219,6 +233,14 @@ def save_egress_state():
 def find_provider(cfg, name):
     for p in cfg["providers"]:
         if p.get("name") == name:
+            return p
+    return None
+
+
+def fallback_provider(cfg, exclude=None):
+    """Next keyless free pool to try when the primary pool refuses (provider.fallback)."""
+    for p in cfg.get("providers", []):
+        if p.get("fallback") and p is not exclude and p.get("name") != (exclude or {}).get("name"):
             return p
     return None
 
@@ -450,6 +472,43 @@ def get_warp_proxy():
         if p and p.poll() is None:
             return _wireproxy.get("proxy_url", "")
     return ""
+
+
+def _probe_pool(provider):
+    """One tiny live request to see whether this free pool answers right now."""
+    body = {"model": (provider.get("models") or ["x"])[0], "max_tokens": 8,
+            "messages": [{"role": "user", "content": "Reply with: OK"}]}
+    t0 = time.time()
+    try:
+        st, _ct, raw = call_provider(provider, body, timeout=25)
+        ms = int((time.time() - t0) * 1000)
+        txt = raw.decode("utf-8", "replace")
+        if st == 200:
+            try:
+                j = json.loads(txt)
+                ch = (j.get("choices") or [{}])[0].get("message") or {}
+                reply = (ch.get("content") or ch.get("reasoning") or "").strip()[:60]
+                resolved = j.get("model", "")
+            except Exception:
+                reply, resolved = "", ""
+            return {"ok": True, "status": 200, "ms": ms, "reply": reply, "resolvedModel": resolved}
+        ra = _last_retry_after
+        return {"ok": False, "status": st, "ms": ms, "retryAfter": ra,
+                "error": ("limit" if detect_limit_error(st, txt) else txt[:120])}
+    except Exception as ex:
+        return {"ok": False, "status": 0, "ms": int((time.time() - t0) * 1000), "error": str(ex)[:160]}
+
+
+def pool_status(cfg):
+    out = []
+    for p in cfg.get("providers", []):
+        entry = {"name": p.get("name"), "baseUrl": p.get("baseUrl"), "models": p.get("models", []),
+                 "fallback": bool(p.get("fallback")), "usesWarp": bool(_provider_uses_warp(p)), "live": None}
+        if not p.get("fallback") or (cfg.get("settings", {}).get("poolProbe", True)):
+            entry["live"] = _probe_pool(p)
+        out.append(entry)
+    return {"pools": out, "primary": (default_provider(cfg) or {}).get("name"),
+            "fallback": (fallback_provider(cfg) or {}).get("name"), "checkedAt": now_iso()}
 
 
 def build_diagnostics(cfg):
@@ -865,12 +924,33 @@ def detect_limit_error(status, body_text):
 # --------------------------------------------------------------------------
 # Proxy to OpenCode Free (+ auto-rotate on limit)
 # --------------------------------------------------------------------------
+_last_retry_after = 0
+
+
+def _provider_headers(provider):
+    """Wire identity per pool: only opencode.ai expects the official OpenCode shape."""
+    base = (provider.get("baseUrl") or "").lower()
+    if "opencode.ai" in base:
+        return {"User-Agent": "opencode/stable/2.3.0/cli", "x-opencode-client": "cli"}
+    h = {"User-Agent": "PocketPool/1.3"}
+    for k, v in (provider.get("headers") or {}).items():
+        h[str(k)] = str(v)
+    return h
+
+
+def _provider_uses_warp(provider):
+    """WARP only where it helps (opencode.ai shared pool); other pools go direct."""
+    if provider.get("useWarp") is not None:
+        return bool(provider.get("useWarp"))
+    return "opencode.ai" in (provider.get("baseUrl") or "").lower()
+
+
 def call_provider(provider, body, timeout=None):
-    """Panggil provider via curl (fingerprint TLS diterima opencode.ai, hindari Error 1010).
-    Kembalikan (status:int, content_type:str, body:bytes)."""
+    """Call a provider through curl; returns (status, content_type, body_bytes)."""
+    global _last_retry_after
     base = provider.get("baseUrl", "").rstrip("/")
     if not base:
-        raise ValueError("Provider baseUrl kosong")
+        raise ValueError("provider baseUrl is empty")
     url = base + "/chat/completions"
     payload = json.dumps(body)
     to = int(timeout or provider.get("timeout", 120))
@@ -882,11 +962,11 @@ def call_provider(provider, body, timeout=None):
            "-D", "-",
            "-w", "\n---LARPSTATUS:%{http_code}---",
            "-d", payload]
-    if _header_profile == "opencode":
-        cmd += ["-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli"]
+    for _k, _v in _provider_headers(provider).items():
+        cmd += ["-H", f"{_k}: {_v}"]
     if provider.get("apiKey"):
         cmd += ["-H", "Authorization: Bearer " + provider["apiKey"]]
-    warp_proxy = get_warp_proxy()
+    warp_proxy = get_warp_proxy() if _provider_uses_warp(provider) else ""
     if warp_proxy:
         cmd += ["-x", warp_proxy]
         if _force_ipv6:
@@ -919,7 +999,18 @@ def call_provider(provider, body, timeout=None):
     cm = re.search(r"(?im)^content-type:\s*([^\r\n]+)", header_txt)
     if cm:
         ctype = cm.group(1).strip().split(";")[0]
-    dlog("provider", f"resp status={status} ctype={ctype} bytes={len(body_txt)}", "WARN" if status >= 400 else "INFO")
+    _ra = 0
+    _rm = re.search(r"(?im)^retry-after:\s*(\d+)", header_txt)
+    if _rm:
+        _ra = int(_rm.group(1))
+    _last_retry_after = _ra
+    _xmodel = ""
+    _xm = re.search(r"(?im)^x-kilo-resolved-model:\s*([^\r\n]+)", header_txt)
+    if _xm:
+        _xmodel = _xm.group(1).strip()
+    dlog("provider", f"resp status={status} ctype={ctype} bytes={len(body_txt)}"
+                     + (f" retry-after={_ra}s" if _ra else "")
+                     + (f" model={_xmodel}" if _xmodel else ""), "WARN" if status >= 400 else "INFO")
     return status, ctype, body_txt.encode("utf-8")
 
 
@@ -950,6 +1041,32 @@ def proxy_chat(handler, body):
     except Exception as e:
         handler.send_json({"error": {"message": f"Failed to reach provider: {e}"}}, status=502)
         return
+
+    # Free pool refused -> try the other keyless free pool first (no rotation burned)
+    if status >= 400 and detect_limit_error(status, data.decode("utf-8", "replace")):
+        fb = fallback_provider(cfg, exclude=provider)
+        if fb:
+            fb_body = dict(body)
+            fb_body["model"] = (fb.get("models") or ["kilo-auto/free"])[0]
+            fb_body.pop("_tokenName", None)
+            dlog("chat", f"pool {provider['name']} refused (status={status}); falling back to {fb['name']}")
+            try:
+                fst, fct, fdata = call_provider(fb, fb_body)
+                if fst == 200:
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", fct)
+                    handler.send_header("Access-Control-Allow-Origin", "*")
+                    handler.send_header("X-PocketPool-Pool", fb["name"])
+                    handler.send_header("Content-Length", str(len(fdata)))
+                    handler.end_headers()
+                    handler.wfile.write(fdata)
+                    handler.wfile.flush()
+                    log_activity({"time": now_iso(), "token": body.get("_tokenName", "?"), "model": fb_body["model"],
+                                  "provider": fb["name"], "status": 200, "stream": False})
+                    return
+                dlog("chat", f"fallback {fb['name']} failed status={fst}", "WARN")
+            except Exception as ex:
+                dlog("chat", f"fallback {fb['name']} error: {ex}", "WARN")
 
     if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
         dlog("chat", "provider connect failed (status=0) -> rotating tunnel", "WARN")
@@ -1035,6 +1152,7 @@ def update_project():
 
 
 def _responses_to_messages(body):
+    """Convert Responses API input/tools into Chat Completions messages/tools."""
     msgs = []
     if body.get("instructions"):
         msgs.append({"role": "system", "content": body["instructions"]})
@@ -1045,6 +1163,18 @@ def _responses_to_messages(body):
         for item in inp:
             if not isinstance(item, dict):
                 continue
+            itype = item.get("type")
+            if itype == "function_call_output":
+                msgs.append({"role": "tool", "tool_call_id": item.get("call_id", ""),
+                             "content": str(item.get("output", ""))})
+                continue
+            if itype == "function_call":
+                msgs.append({"role": "assistant", "content": None, "tool_calls": [{
+                    "id": item.get("call_id", "call_" + secrets.token_hex(6)), "type": "function",
+                    "function": {"name": item.get("name", ""), "arguments": item.get("arguments", "{}")}}]})
+                continue
+            if itype in ("reasoning", "item_reference"):
+                continue
             role = item.get("role", "user")
             content = item.get("content")
             if isinstance(content, str):
@@ -1052,7 +1182,7 @@ def _responses_to_messages(body):
             elif isinstance(content, list):
                 parts = []
                 for p in content:
-                    if isinstance(p, dict) and p.get("type") in ("input_text", "text"):
+                    if isinstance(p, dict) and p.get("type") in ("input_text", "text", "output_text"):
                         parts.append(p.get("text", ""))
                     elif isinstance(p, str):
                         parts.append(p)
@@ -1062,7 +1192,18 @@ def _responses_to_messages(body):
             msgs.append({"role": role, "content": text})
     if not msgs:
         msgs = [{"role": "user", "content": ""}]
-    return msgs
+    tools = []
+    for t in body.get("tools") or []:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function":
+            if isinstance(t.get("function"), dict):
+                tools.append({"type": "function", "function": t["function"]})
+            elif t.get("name"):
+                tools.append({"type": "function", "function": {
+                    "name": t["name"], "description": t.get("description", ""),
+                    "parameters": t.get("parameters") or {"type": "object", "properties": {}}}})
+    return msgs, tools
 
 
 def _relay_responses_stream(out, handler, model):
@@ -1073,6 +1214,8 @@ def _relay_responses_stream(out, handler, model):
     started = False
     full = ""
     usage = None
+    reasoning_buf = []
+    tool_calls = {}  # index -> {id, name, args}
 
     def base(status_str):
         return {"id": rid, "object": "response", "created_at": created, "status": status_str, "model": model, "output": []}
@@ -1085,8 +1228,13 @@ def _relay_responses_stream(out, handler, model):
         handler.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8"))
         handler.wfile.flush()
 
+    created_sent = False
+
     def start_events():
-        emit("response.created", {"type": "response.created", "response": base("in_progress")})
+        nonlocal created_sent
+        if not created_sent:
+            created_sent = True
+            emit("response.created", {"type": "response.created", "response": base("in_progress")})
         emit("response.output_item.added", {"type": "response.output_item.added", "output_index": 0,
                                             "item": {"id": item_id, "type": "message", "status": "in_progress",
                                                      "role": "assistant", "content": []}})
@@ -1114,14 +1262,29 @@ def _relay_responses_stream(out, handler, model):
             if obj.get("usage"):
                 usage = obj["usage"]
             for ch in obj.get("choices", []) or []:
-                text = ((ch.get("delta") or {}).get("content") or "")
-                if not started:
-                    started = True
-                    start_events()
+                delta = ch.get("delta") or {}
+                if delta.get("reasoning"):
+                    reasoning_buf.append(delta["reasoning"])
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    slot = tool_calls.setdefault(idx, {"id": "", "name": "", "args": ""})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["args"] += fn["arguments"]
+                text = (delta.get("content") or "")
                 if text:
+                    if not started:
+                        started = True
+                        start_events()
                     full += text
                     emit("response.output_text.delta", {"type": "response.output_text.delta", "item_id": item_id,
                                                          "output_index": 0, "content_index": 0, "delta": text})
+    if not created_sent:
+        emit("response.created", {"type": "response.created", "response": base("in_progress")})
     if not started:
         started = True
         start_events()
@@ -1134,9 +1297,40 @@ def _relay_responses_stream(out, handler, model):
                                         "item": {"id": item_id, "type": "message", "status": "completed",
                                                  "role": "assistant",
                                                  "content": [{"type": "output_text", "text": full, "annotations": []}]}})
+    # reasoning (Kilo/OpenCode free models often answer in the reasoning field when hidden)
+    out_items = [{"id": item_id, "type": "message", "status": "completed", "role": "assistant",
+                  "content": [{"type": "output_text", "text": full, "annotations": []}]}]
+    if reasoning_buf:
+        rt = "".join(reasoning_buf)
+        emit("response.reasoning_summary_text.delta", {"type": "response.reasoning_summary_text.delta",
+                                                       "item_id": item_id, "output_index": 1,
+                                                       "summary_index": 0, "delta": rt})
+        emit("response.reasoning_summary_text.done", {"type": "response.reasoning_summary_text.done",
+                                                      "item_id": item_id, "output_index": 1,
+                                                      "summary_index": 0, "text": rt})
+        out_items.append({"id": "rs_" + secrets.token_hex(8), "type": "reasoning", "status": "completed",
+                          "summary": [{"type": "summary_text", "text": rt}]})
+    # function calls (tool_calls) relayed as response function_call items
+    for idx in sorted(tool_calls):
+        tc = tool_calls[idx]
+        if not tc.get("name"):
+            continue
+        call_id = tc.get("id") or ("call_" + secrets.token_hex(8))
+        fc_item = {"id": "fc_" + secrets.token_hex(8), "type": "function_call", "status": "completed",
+                   "call_id": call_id, "name": tc["name"], "arguments": tc.get("args") or "{}"}
+        emit("response.output_item.added", {"type": "response.output_item.added", "output_index": 1 + len(out_items),
+                                            "item": {**fc_item, "status": "in_progress", "arguments": ""}})
+        emit("response.function_call_arguments.delta", {"type": "response.function_call_arguments.delta",
+                                                        "item_id": fc_item["id"], "output_index": 1 + len(out_items),
+                                                        "delta": tc.get("args") or "{}"})
+        emit("response.function_call_arguments.done", {"type": "response.function_call_arguments.done",
+                                                       "item_id": fc_item["id"], "output_index": 1 + len(out_items),
+                                                       "arguments": tc.get("args") or "{}"})
+        emit("response.output_item.done", {"type": "response.output_item.done",
+                                           "output_index": 1 + len(out_items), "item": fc_item})
+        out_items.append(fc_item)
     comp = base("completed")
-    comp["output"] = [{"id": item_id, "type": "message", "status": "completed", "role": "assistant",
-                       "content": [{"type": "output_text", "text": full, "annotations": []}]}]
+    comp["output"] = out_items
     if usage:
         comp["usage"] = {"input_tokens": usage.get("prompt_tokens", 0),
                          "output_tokens": usage.get("completion_tokens", 0),
@@ -1154,8 +1348,18 @@ def handle_responses(handler, body, token_name):
     if not provider:
         handler.send_json({"error": {"message": "No provider configured."}}, status=500)
         return
+    msgs, tools = _responses_to_messages(body)
     chat_body = {"model": body.get("model") or (provider.get("models") or ["big-pickle"])[0],
-                 "messages": _responses_to_messages(body), "stream": bool(body.get("stream"))}
+                 "messages": msgs, "stream": bool(body.get("stream"))}
+    if tools:
+        chat_body["tools"] = tools
+    if body.get("tool_choice") is not None:
+        tc = body["tool_choice"]
+        if isinstance(tc, dict) and tc.get("type") == "function" and tc.get("name"):
+            tc = {"type": "function", "function": {"name": tc["name"]}}
+        chat_body["tool_choice"] = tc
+    if body.get("parallel_tool_calls") is not None:
+        chat_body["parallel_tool_calls"] = body["parallel_tool_calls"]
     if body.get("max_output_tokens"):
         chat_body["max_tokens"] = body["max_output_tokens"]
     for k in ("temperature", "top_p"):
@@ -1173,6 +1377,19 @@ def handle_responses(handler, body, token_name):
     except Exception as e:
         handler.send_json({"error": {"message": f"Failed to reach provider: {e}"}}, status=502)
         return
+    if status >= 400 and detect_limit_error(status, data.decode("utf-8", "replace")):
+        fb = fallback_provider(cfg, exclude=provider)
+        if fb:
+            fb_body = dict(chat_body)
+            fb_body["model"] = (fb.get("models") or ["kilo-auto/free"])[0]
+            dlog("responses", f"pool {provider['name']} refused (status={status}); falling back to {fb['name']}")
+            try:
+                fst, fct, fdata = call_provider(fb, fb_body)
+                if fst == 200:
+                    status, ctype, data, provider = fst, fct, fdata, fb
+                    chat_body["model"] = fb_body["model"]
+            except Exception as ex:
+                dlog("responses", f"fallback error: {ex}", "WARN")
     if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
         if rotate_identity(cfg).get("ok"):
             try:
@@ -1191,6 +1408,8 @@ def handle_responses(handler, body, token_name):
                 handler.send_response(status)
                 handler.send_header("Content-Type", ctype)
                 handler.send_header("Access-Control-Allow-Origin", "*")
+                if _last_retry_after:
+                    handler.send_header("Retry-After", str(_last_retry_after))
                 handler.send_header("Content-Length", str(len(data)))
                 handler.end_headers()
                 handler.wfile.write(data)
@@ -1200,7 +1419,8 @@ def handle_responses(handler, body, token_name):
             return
     try:
         obj = json.loads(data.decode("utf-8", "replace"))
-        text = obj["choices"][0]["message"]["content"]
+        msg = obj["choices"][0]["message"]
+        text = msg.get("content") or ""
         usage = obj.get("usage") or {}
     except Exception:
         try:
@@ -1214,10 +1434,20 @@ def handle_responses(handler, body, token_name):
             pass
         return
     rid = "resp_" + secrets.token_hex(12)
+    out_items = [{"id": "msg_" + secrets.token_hex(12), "type": "message", "status": "completed",
+                  "role": "assistant", "content": [{"type": "output_text", "text": text, "annotations": []}]}]
+    if msg.get("reasoning"):
+        out_items.append({"id": "rs_" + secrets.token_hex(8), "type": "reasoning", "status": "completed",
+                          "summary": [{"type": "summary_text", "text": msg["reasoning"]}]})
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        if not fn.get("name"):
+            continue
+        out_items.append({"id": "fc_" + secrets.token_hex(8), "type": "function_call", "status": "completed",
+                          "call_id": tc.get("id") or ("call_" + secrets.token_hex(8)),
+                          "name": fn["name"], "arguments": fn.get("arguments") or "{}"})
     resp = {"id": rid, "object": "response", "created_at": int(datetime.now(timezone.utc).timestamp()),
-            "status": "completed", "model": chat_body["model"],
-            "output": [{"id": "msg_" + secrets.token_hex(12), "type": "message", "status": "completed",
-                        "role": "assistant", "content": [{"type": "output_text", "text": text, "annotations": []}]}],
+            "status": "completed", "model": chat_body["model"], "output": out_items,
             "usage": {"input_tokens": usage.get("prompt_tokens", 0),
                       "output_tokens": usage.get("completion_tokens", 0),
                       "total_tokens": usage.get("total_tokens", 0)}}
@@ -1245,8 +1475,8 @@ def _watchdog_loop(cfg):
                         dead = True
                 except Exception:
                     dead = True
-            if dead:
-                dlog("watchdog", "tunnel unhealthy -> rotating", "WARN")
+            if dead and cfg["egress"].get("rotateMode", "auto") == "auto":
+                dlog("watchdog", "tunnel unhealthy (IP/trace) -> rotating", "WARN")
                 rotate_identity(cfg, "warp")
         except Exception as ex:
             dlog("watchdog", f"error: {ex}", "WARN")
@@ -1297,6 +1527,7 @@ def run_selftest(cfg):
         _selftest["running"] = False
         return
     url = provider.get("baseUrl", "").rstrip("/") + "/chat/completions"
+    dlog("selftest", "pool probe: " + json.dumps([{"name": q["name"], "live": q["live"]} for q in pool_status(cfg)["pools"]]))
     payload = json.dumps({"model": (provider.get("models") or ["big-pickle"])[0], "max_tokens": 8,
                           "messages": [{"role": "user", "content": "Reply with OK"}]})
     bins = []
@@ -1363,15 +1594,16 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     else:
         auth = None
     retried = False
+    _switched = False
     _tries = 0
     while True:
-        warp_proxy = get_warp_proxy()
+        warp_proxy = get_warp_proxy() if _provider_uses_warp(provider) else ""
         cmd = [_curl_bin(), "-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
                "--connect-timeout", "15", "--max-time", str(to + 10),
                "-D", "-", "-d", payload]
-        if _header_profile == "opencode":
-            cmd += ["-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli"]
+        for _k, _v in _provider_headers(provider).items():
+            cmd += ["-H", f"{_k}: {_v}"]
         if auth:
             cmd += ["-H", "Authorization: " + auth]
         if warp_proxy:
@@ -1435,10 +1667,30 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         if status >= 400:
             data = proc.stdout.read() if proc.stdout else b""
             proc.wait()
-            if not retried and detect_limit_error(status, data.decode("utf-8", "replace")):
-                retried = True
-                if rotate_identity(cfg).get("ok") and cfg["egress"].get("resumeAfterRotation", True):
-                    continue
+            _ra = 0
+            _rm = re.search(rb"(?im)^retry-after:\s*(\d+)", head)
+            if _rm:
+                _ra = int(_rm.group(1))
+            _is_free_limit = detect_limit_error(status, data.decode("utf-8", "replace"))
+            dlog("provider", f"stream provider refused status={status} retryAfter={_ra}s provider={provider['name']}", "WARN")
+            if _is_free_limit:
+                fb = fallback_provider(cfg, exclude=provider)
+                if fb and not _switched:
+                    _switched = True
+                    dlog("provider", f"free pool {provider['name']} refused; switching to {fb['name']} (no rotation burned)")
+                    fb_body = dict(body)
+                    fb_body["model"] = (fb.get("models") or ["kilo-auto/free"])[0]
+                    return proxy_chat_stream(handler, fb, fb_body, cfg, transform=transform)
+                if not retried and cfg["egress"].get("rotateMode", "auto") == "auto":
+                    retried = True
+                    if _ra and _ra <= 150:
+                        dlog("provider", f"retry-after {_ra}s is short: waiting instead of rotating")
+                        _t.sleep(_ra + 2)
+                    elif rotate_identity(cfg).get("ok") and cfg["egress"].get("resumeAfterRotation", True):
+                        dlog("provider", "rotated tunnel after limit; retrying request")
+                        continue
+            elif status == 0 and _ra == 0:
+                pass
             try:
                 handler.send_response(status)
                 handler.send_header("Content-Type", ctype)
@@ -1501,7 +1753,7 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
 # HTML dashboard
 # --------------------------------------------------------------------------
 HTML = r"""<!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1569,9 +1821,15 @@ HTML = r"""<!DOCTYPE html>
         <div class="item"><b id="stRot">0</b><span>Rotations this hour</span></div>
         <div class="item"><b id="stPort">—</b><span>Port</span></div>
       </div>
-      <p class="muted" style="margin-top:12px">Provider: <b>OpenCode Free</b> (big-pickle, deepseek-v4.1-flash-free, beam-free) — no API key needed.</p>
+      <p class="muted" style="margin-top:12px">Pools: <b>OpenCode Free</b> (big-pickle, deepseek-v4.1-flash-free) and fallback <b>Kilo Free</b> (kilo-auto/free) — both keyless, 100% free.</p>
       <p>Point your phone CLI to:</p>
       <p><code id="epUrl">http://localhost:8080/v1</code> <button class="ghost small" onclick="copyText(document.getElementById('epUrl').textContent)">Copy</button></p>
+    </div>
+    <div class="card">
+      <h2>Free pools</h2>
+      <p class="muted small">Both pools are keyless. When the OpenCode shared pool refuses (429 FreeUsageLimitError), PocketPool automatically asks Kilo Free instead — no WARP rotation is burned for a shared pool that is simply empty.</p>
+      <div class="row"><button class="ghost" onclick="doPools()">Check pools now</button><span id="poolsResult" class="muted small"></span></div>
+      <div id="poolsBox" style="margin-top:10px"></div>
     </div>
     <div class="card">
       <h2>Recent activity</h2>
@@ -1599,9 +1857,9 @@ HTML = r"""<!DOCTYPE html>
         <div class="item"><b id="egBackend">—</b><span>Backend</span></div>
         <div class="item"><b id="egIdentity">—</b><span>Identity</span></div>
         <div class="item"><b id="egExitIp">—</b><span>Exit IP</span></div>
-        <div class="item"><b id="egCount">0</b><span>Rotasi / cap</span></div>
+        <div class="item"><b id="egCount">0</b><span>Rotations / cap</span></div>
         <div class="item"><b id="egBurned">0</b><span>Burned IPs</span></div>
-        <div class="item"><b id="egRequests">0</b><span>Request</span></div>
+        <div class="item"><b id="egRequests">0</b><span>Requests</span></div>
       </div>
     </div>
     <div class="card">
@@ -1649,13 +1907,13 @@ HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h2>Create API Key</h2>
       <div class="row">
-        <div style="flex:1;min-width:200px"><label>Nama token</label><input id="tokName" placeholder="hp-ku"></div>
+        <div style="flex:1;min-width:200px"><label>Key name</label><input id="tokName" placeholder="my-phone"></div>
         <div style="align-self:flex-end"><button onclick="createToken()">+ Create API Key</button></div>
       </div>
       <div id="tokResult" class="hidden" style="margin-top:12px"><label>New API Key (shown once, copy now):</label><code id="tokValue"></code> <button class="ghost small" onclick="copyText(document.getElementById('tokValue').textContent)">Copy</button></div>
     </div>
     <div class="card">
-      <h2>Daftar token</h2>
+      <h2>API Keys</h2>
       <table id="tblTokens"><thead><tr><th>Name</th><th>API Key</th><th>Created</th><th></th></tr></thead><tbody></tbody></table>
     </div>
   </section>
@@ -1692,6 +1950,23 @@ function toast(m,ok=true){const t=$("#toast");t.textContent=m;t.style.background
 async function api(path,opts={}){const r=await fetch(path,{headers:{"Content-Type":"application/json"},...opts});if(!r.ok){let e=await r.json().catch(()=>({error:{message:r.statusText}}));throw new Error(e.error?.message||r.statusText);}return r.json();}
 function fmtTime(iso){try{return new Date(iso).toLocaleTimeString();}catch{return iso||"—";}}
 
+async function doPools(){
+  const box=$("#poolsBox"),msg=$("#poolsResult");msg.textContent="Probing...";
+  try{
+    const r=await api("/api/pools");box.innerHTML="";
+    r.pools.forEach(p=>{
+      const live=p.live||{};const ok=live.ok===true;
+      const d=document.createElement("div");d.className="item";d.style.cssText="background:#0f1524;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px";
+      const tag=p.fallback?"fallback":"primary";
+      let txt=`<b>${p.name}</b> <span class="muted small">(${tag})</span><br>`;
+      if(live.status===undefined){txt+=`<span class="muted small">not probed</span>`;}
+      else if(ok){txt+=`<span style="color:var(--ok)">● OK ${live.ms}ms</span> <span class="muted small">model: ${(live.resolvedModel||p.models[0]||"").slice(0,60)}</span>`;}
+      else{txt+=`<span style="color:var(--err)">● ${live.error||"failed"}</span>`;if(live.retryAfter){txt+=` <span class="muted small">(reset in ${Math.round(live.retryAfter/60)} min)</span>`;}}
+      d.innerHTML=txt;box.appendChild(d);
+    });
+    msg.textContent="checked "+fmtTime(r.checkedAt);
+  }catch(e){msg.textContent="error: "+e.message;}
+}
 async function refresh(){
   CFG=await api("/api/config");const st=await api("/api/status");
   $("#pillUrl").textContent=st.url;$("#stTokens").textContent=CFG.tokens.length;$("#stPort").textContent=CFG.settings.port;
@@ -1803,7 +2078,8 @@ class Handler(BaseHTTPRequestHandler):
             shown = "localhost" if bh in ("0.0.0.0", "") else bh
             return self.send_json({"version": VERSION, "host": bh, "port": bp, "url": f"http://{local_ip()}:{bp}",
                                    "localUrl": f"http://{shown}:{bp}", "uptime": f"{mins}m {secs}s",
-                                   "tokens": len(cfg["tokens"]), "providers": len(cfg["providers"]), "activity": _activity[-20:]})
+                                   "tokens": len(cfg["tokens"]), "providers": len(cfg["providers"]),
+                                   "pools": [p.get("name") for p in cfg["providers"]], "activity": _activity[-20:]})
         if path == "/api/config":
             return self.send_json(load_config())
         if path == "/api/tokens":
@@ -1812,6 +2088,8 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_config()
             st = load_egress_state()
             return self.send_json({"egress": cfg["egress"], "state": st, "currentPublicIp": st.get("currentExitIp") or probe_exit_ip()})
+        if path == "/api/pools":
+            return self.send_json(pool_status(load_config()))
         if path == "/api/egress/history":
             st = load_egress_state()
             return self.send_json({"rotations": st.get("rotations", []), "burnedIps": st.get("burnedIps", [])})
@@ -1875,10 +2153,13 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(_raw.decode("utf-8", "replace"))
                 reply = ""
                 try:
-                    reply = data["choices"][0]["message"]["content"]
+                    _m = data["choices"][0]["message"]
+                    reply = _m.get("content") or _m.get("reasoning") or ""
                 except Exception:
                     reply = str(data)[:200]
-                return self.send_json({"ok": True, "provider": p["name"], "reply": reply.strip()})
+                return self.send_json({"ok": _st == 200, "provider": p["name"], "status": _st,
+                                       "reply": (reply or "").strip(),
+                                       "error": None if _st == 200 else (str(data.get("error", data))[:200])})
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)}, status=502)
         if path == "/api/debug/clear":
