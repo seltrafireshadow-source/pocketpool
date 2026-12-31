@@ -486,6 +486,28 @@ def _maybe_proot(bin_path, args):
     return [bin_path] + list(args)
 
 
+def _ca_bundle():
+    prefix = os.environ.get("PREFIX", "")
+    cands = []
+    if prefix:
+        cands += [os.path.join(prefix, "etc", "tls", "cert.pem"),
+                  os.path.join(prefix, "etc", "ssl", "cert.pem")]
+    cands.append("/etc/ssl/certs/ca-certificates.crt")
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def _go_env():
+    env = dict(os.environ)
+    ca = _ca_bundle()
+    if ca:
+        env["SSL_CERT_FILE"] = ca
+    env.setdefault("SSL_CERT_DIR", "")
+    return env
+
+
 def _register_via_proot(wgcf, data_dir):
     class R:
         returncode = 1
@@ -504,7 +526,7 @@ def _register_via_proot(wgcf, data_dir):
         pass
     cmd = [proot, "-b", f"{resolv}:/etc/resolv.conf", wgcf, "register", "--accept-tos"]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90, cwd=str(data_dir))
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90, cwd=str(data_dir), env=_go_env())
         dlog("warp", f"register(proot) rc={r.returncode} out={((r.stderr or '') + (r.stdout or ''))[-300:]!r}")
         return r
     except Exception as ex:
@@ -540,7 +562,7 @@ def rotate_warp(cfg):
         except Exception as ex:
             dlog("warp", f"could not move account aside: {ex}", "WARN")
     try:
-        r = subprocess.run([wgcf, "register", "--accept-tos"], capture_output=True, text=True, timeout=90, cwd=str(data_dir))
+        r = subprocess.run([wgcf, "register", "--accept-tos"], capture_output=True, text=True, timeout=90, cwd=str(data_dir), env=_go_env())
         dlog("warp", f"register(fresh) rc={r.returncode} out={((r.stderr or '') + (r.stdout or ''))[-300:]!r}")
         if r.returncode != 0:
             r = _register_via_proot(wgcf, data_dir)
