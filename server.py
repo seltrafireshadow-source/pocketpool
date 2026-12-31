@@ -29,14 +29,14 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 VERSION = "1.2.0"
-BRAND = "PocketPool"  # nama brand tetap, tidak diubah oleh pengguna
+BRAND = "PocketPool"  # fixed brand, never changed by the user
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 STATE_FILE = BASE_DIR / "egress-state.json"
 DEBUG_FILE = BASE_DIR / "debug.log"
 
 # --------------------------------------------------------------------------
-# Konfigurasi default — HANYA OpenCode Free
+# Default configuration — OpenCode Free ONLY
 # --------------------------------------------------------------------------
 DEFAULT_CONFIG = {
     "settings": {
@@ -50,7 +50,7 @@ DEFAULT_CONFIG = {
         {
             "name": "OpenCode Free",
             "baseUrl": "https://opencode.ai/inference/openai/v1",
-            "apiKey": "",  # model gratis tidak butuh API key
+            "apiKey": "",  # free models need no API key
             "models": ["big-pickle", "deepseek-v4.1-flash-free", "beam-free"],
             "isDefault": True,
             "timeout": 120,
@@ -348,7 +348,7 @@ def start_wireproxy(cfg, profile_text):
 
 
 def _start_wireproxy_once(cfg, profile_text):
-    """Jalankan wireproxy dengan profil wgcf -> HTTP proxy lokal (exit IP WARP)."""
+    """Run wireproxy with a wgcf profile -> local HTTP proxy (WARP exit IP)."""
     e = cfg["egress"]
     wireproxy_bin = resolve_bin(e.get("wireproxyBin") or "wireproxy")
     if not wireproxy_bin:
@@ -985,7 +985,7 @@ def proxy_chat(handler, body):
 
 
 # --------------------------------------------------------------------------
-# Update (git pull) — tidak perlu download ulang
+# Update (git pull) — no re-download needed
 # --------------------------------------------------------------------------
 def git_rev():
     try:
@@ -998,7 +998,7 @@ def git_rev():
 
 
 def update_project():
-    """Tarik update dari GitHub (git pull --ff-only). Tidak perlu download ulang."""
+    """Pull updates from GitHub (git pull --ff-only). No re-download needed."""
     before = git_rev()
     try:
         r = subprocess.run(
@@ -1536,7 +1536,7 @@ HTML = r"""<!DOCTYPE html>
         <div class="item"><b id="stRot">0</b><span>Rotations this hour</span></div>
         <div class="item"><b id="stPort">—</b><span>Port</span></div>
       </div>
-      <p class="muted" style="margin-top:12px">Provider: <b>OpenCode Free</b> (big-pickle, deepseek-v4.1-flash-free, beam-free) — tanpa API key.</p>
+      <p class="muted" style="margin-top:12px">Provider: <b>OpenCode Free</b> (big-pickle, deepseek-v4.1-flash-free, beam-free) — no API key needed.</p>
       <p>Point your phone CLI to:</p>
       <p><code id="epUrl">http://localhost:8080/v1</code> <button class="ghost small" onclick="copyText(document.getElementById('epUrl').textContent)">Copy</button></p>
     </div>
@@ -1564,7 +1564,7 @@ HTML = r"""<!DOCTYPE html>
       <h2>Egress status</h2>
       <div class="kv">
         <div class="item"><b id="egBackend">—</b><span>Backend</span></div>
-        <div class="item"><b id="egIdentity">—</b><span>Identitas</span></div>
+        <div class="item"><b id="egIdentity">—</b><span>Identity</span></div>
         <div class="item"><b id="egExitIp">—</b><span>Exit IP</span></div>
         <div class="item"><b id="egCount">0</b><span>Rotasi / cap</span></div>
         <div class="item"><b id="egBurned">0</b><span>Burned IPs</span></div>
@@ -1593,7 +1593,7 @@ HTML = r"""<!DOCTYPE html>
         <span class="switch"><input type="checkbox" id="eAuto"><label for="eAuto" style="margin:0">Auto-rotate on limit</label></span>
         <span class="switch"><input type="checkbox" id="eResume"><label for="eResume" style="margin:0">Retry after rotate</label></span>
       </div>
-      <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Simpan egress</button></div>
+      <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Save egress</button></div>
     </div>
     <div class="card">
       <h2>Connection self-test</h2>
@@ -1629,7 +1629,7 @@ HTML = r"""<!DOCTYPE html>
 
   <section id="tab-settings" class="hidden">
     <div class="card">
-      <h2>Pengaturan server</h2>
+      <h2>Server settings</h2>
       <div class="grid2">
         <div><label>Host</label><input id="sHost" placeholder="0.0.0.0"></div>
         <div><label>Display name (optional, for URL)</label><input id="sName" placeholder="e.g. hpku.local"></div>
@@ -1682,7 +1682,7 @@ function renderTokens(){const tb=$("#tblTokens tbody");tb.innerHTML="";CFG.token
 function renderActivity(rows){const tb=$("#tblActivity tbody");tb.innerHTML="";rows.slice().reverse().slice(0,20).forEach(a=>{const tr=document.createElement("tr");tr.innerHTML=`<td>${fmtTime(a.time)}</td><td>${a.token}</td><td>${a.model}</td><td>${a.provider}</td><td>${a.status}</td>`;tb.appendChild(tr);});}
 
 async function createToken(){const name=$("#tokName").value.trim()||"token";const r=await api("/api/tokens",{method:"POST",body:JSON.stringify({name})});$("#tokValue").textContent=r.token;$("#tokResult").classList.remove("hidden");$("#tokName").value="";toast("API Key created");refresh();}
-async function revokeToken(id){if(!confirm("Hapus token?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key deleted");refresh();}
+async function revokeToken(id){if(!confirm("Delete this API Key?"))return;await api("/api/tokens?id="+id,{method:"DELETE"});toast("API Key deleted");refresh();}
 async function doRestart(){if(!confirm("Restart server now?"))return;try{await api("/api/restart",{method:"POST",body:JSON.stringify({})});toast("Restarting...");setTimeout(()=>location.reload(),2500);}catch(e){toast("Restart: "+e.message,false);}}
 async function doUpdate(){$("#updResult").textContent="Updating...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"up to date"):("Failed: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update failed",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Failed: "+e.message;}}
 async function doProbe(){$("#probeResult").textContent="Probing...";try{const r=await api("/api/probe");$("#probeResult").textContent=`backend=${r.backend} · ip=${r.ip} · warpRunning=${r.wireproxyRunning}`;}catch(e){$("#probeResult").textContent="Failed: "+e.message;}}
@@ -1836,7 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
             if not p:
                 return self.send_json({"error": {"message": "Provider not found"}}, status=404)
             test_body = {"model": body.get("model") or (p.get("models") or ["test"])[0],
-                         "messages": [{"role": "user", "content": "Balas dengan satu kata: OK"}], "max_tokens": 20}
+                         "messages": [{"role": "user", "content": "Reply with a single word: OK"}], "max_tokens": 20}
             try:
                 _st, _ct, _raw = call_provider(p, test_body)
                 data = json.loads(_raw.decode("utf-8", "replace"))
