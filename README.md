@@ -57,6 +57,13 @@ Endpoint: `https://opencode.ai/inference/openai/v1/chat/completions`
 | `tor` | Sirkuit Tor baru. |
 | `none` | Tanpa routing (fallback). |
 
+## Update
+
+Tidak perlu download ulang. Server sudah disiapkan mekanisme update:
+
+- Tombol **Perbarui sekarang** (tab Pengaturan) → menjalankan `git pull`.
+- **Auto-update** saat server start (bisa dimatikan di Pengaturan).
+
 ## Berkas
 
 ```text
