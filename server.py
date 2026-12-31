@@ -105,7 +105,7 @@ def _curl_bin():
     if _curl_bin_cache:
         return _curl_bin_cache[0]
     found = None
-    for n in ("curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl-impersonate", "curl"):
+    for n in ("curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl-impersonate", "curl"):
         found = resolve_bin(n)
         if found:
             break
@@ -1276,7 +1276,7 @@ def run_selftest(cfg):
     payload = json.dumps({"model": (provider.get("models") or ["big-pickle"])[0], "max_tokens": 8,
                           "messages": [{"role": "user", "content": "Reply with OK"}]})
     bins = []
-    for n in ("curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
+    for n in ("curl_chrome151", "curl_chrome150", "curl-impersonate-chrome", "curl-impersonate-firefox", "curl-impersonate-safari", "curl"):
         p = resolve_bin(n)
         if p and p not in bins:
             bins.append(p)
