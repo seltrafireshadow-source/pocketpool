@@ -8,10 +8,17 @@ borrows only one of LarpCode's ideas — the unlimited AI pool — and leaves th
 ## What you get
 
 - **100% free unlimited AI tokens.**
-- **OpenAI-compatible API** (`/v1`) that any CLI / agent can call.
+- **Two keyless free pools and automatic fallback** — OpenCode Free first, then Kilo Free
+  (`kilo-auto/free`) when the OpenCode shared pool is empty. No account, no API key, no bill.
+- **OpenAI-compatible API** — both `/v1/chat/completions` and `/v1/responses` (streaming and
+  tools included), so any CLI / agent can use it.
 - **API Key management** — create, copy, revoke.
-- **Network routing** (WARP / Tor) to keep connections stable and unlimited.
+- **Network routing** (WARP / Tor) with IP rotation, only when it actually helps: a refused
+  shared pool is retried on the other free pool first, so rotation quota is not wasted.
+- **Reset-time awareness** — when a pool answers `Retry-After`, PocketPool shows the reset
+  time and waits instead of rotating pointlessly.
 - **Auto-update** (`git pull`) — you never re-download.
+- **Connection self-test** and a verbose debug log for diagnosing anything.
 - **100% local** — your keys and settings stay on your device.
 
 ## Quick start (if you already have Termux + python + git)
@@ -78,10 +85,34 @@ cd ~/pocketpool && bash start.sh
 ```
 Make it executable: `chmod +x ~/.termux/boot/start-pocketpool`.
 
+## The two free pools
+
+| Pool | Endpoint | Models | Needs a key? |
+| --- | --- | --- | --- |
+| **OpenCode Free** (primary) | `https://opencode.ai/inference/openai/v1` | `big-pickle`, `deepseek-v4.1-flash-free`, `beam-free` | no |
+| **Kilo Free** (fallback) | `https://api.kilo.ai/api/gateway` | `kilo-auto/free` | no |
+
+Both use the **shared anonymous free pool**, so they can be temporarily empty. That is not a
+PocketPool limit and not a limit on your API key — it is the provider's pool state, and the
+pool tells you when it resets. PocketPool handles it like this:
+
+1. Ask **OpenCode Free** first.
+2. If it refuses with a free-limit error, ask **Kilo Free** (usually answers immediately).
+3. Only if both are empty, and rotation mode is `auto`, rotate WARP and try again — and if
+   the pool said `Retry-After` is short, wait for the reset instead of burning a rotation.
+
+The **Free pools** card on the Dashboard shows each pool live: status, latency, which model
+actually answered, and the reset countdown when a pool is empty.
+
+> **Why "unlimited" still shows a rotation cap:** the cap (30/hour by default) limits **IP
+> rotations**, not AI usage. AI requests are unlimited; the cap only prevents endless WARP
+> re-registration.
+
 ## Connect your phone CLI / agent
 
 - **Base URL:** `http://localhost:8080/v1` (or `http://<display-name-or-ip>:8080/v1`).
 - **API key:** the key you create in the dashboard (tab **API Keys**).
+- Both endpoints work: `/v1/chat/completions` and `/v1/responses`.
 
 ## Update
 
@@ -92,7 +123,7 @@ Make it executable: `chmod +x ~/.termux/boot/start-pocketpool`.
 
 ```text
 server.py          # server + dashboard + routing engine (single file)
-install.sh         # one-time setup: python + wgcf + wireproxy
+install.sh         # one-time setup: python + wgcf + wireproxy + curl-impersonate + libc++
 start.sh           # run the server
 .gitignore         # config.json & egress-state.json are not committed
 ```
