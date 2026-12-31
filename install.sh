@@ -21,6 +21,7 @@ PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
 
 command -v curl >/dev/null 2>&1 || pkg install -y curl
 command -v proot >/dev/null 2>&1 || pkg install -y proot
+[ -f "$PREFIX/etc/tls/cert.pem" ] || pkg install -y ca-certificates
 mkdir -p "$HOME/.local/bin"
 ARCH="$(uname -m)"
 case "$ARCH" in
