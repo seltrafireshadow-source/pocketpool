@@ -51,7 +51,7 @@ DEFAULT_CONFIG = {
             "name": "OpenCode Free",
             "baseUrl": "https://opencode.ai/inference/openai/v1",
             "apiKey": "",  # free models need no API key
-            "models": ["big-pickle", "deepseek-v4.1-flash-free", "mimo-v2.6-flash-free"],
+            "models": ["big-pickle", "deepseek-v4.1-flash-free", "muse-ember-1.1-free"],
             "isDefault": True,
             "timeout": 120,
         },
@@ -339,11 +339,17 @@ def _fit_model(provider, body):
 
 
 def _provider_for_body(cfg, body):
-    """Pick the provider from the requested model, else the currently active free pool."""
+    """Pick the provider from the requested model, else the currently active free pool.
+    While the model's own pool is cooling down (Retry-After), go straight to the fallback pool."""
     want = body.get("model")
     if want:
         for p in cfg.get("providers", []):
             if want in (p.get("models") or []):
+                if not p.get("fallback") and not _pool_available(p.get("name")):
+                    fb = fallback_provider(cfg, exclude=p)
+                    if fb:
+                        dlog("pool", f"{p.get('name')} cooling down -> routing {want} to {fb['name']} directly")
+                        return fb
                 return p
     return active_provider(cfg)
 
