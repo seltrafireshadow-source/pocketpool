@@ -329,7 +329,18 @@ def _ip_identity(ip):
     return ip
 
 
+_pool_cooldown_loaded = False
+
+
+def _ensure_pool_cooldown():
+    global _pool_cooldown_loaded
+    if not _pool_cooldown_loaded:
+        _pool_cooldown_loaded = True
+        _load_pool_cooldown()
+
+
 def _pool_available(name):
+    _ensure_pool_cooldown()
     ent = _pool_cooldown.get(name)
     if not ent:
         return True
@@ -382,7 +393,29 @@ def _note_pool_cooldown(name, retry_after, from_probe=False):
     except Exception:
         ident = ""
     _pool_cooldown[name] = {"until": until, "identity": ident, "retryAfter": wait}
+    _save_pool_cooldown()
     dlog("pool", f"{name} refused; cooling down {wait}s (next try at {datetime.fromtimestamp(until, timezone.utc).strftime('%H:%M:%SZ')})", "WARN")
+
+
+def _save_pool_cooldown():
+    try:
+        st = load_egress_state()
+        st["poolCooldown"] = {k: dict(v) for k, v in _pool_cooldown.items() if isinstance(v, dict)}
+        save_egress_state()
+    except Exception as ex:
+        dlog("pool", f"could not persist cooldown: {ex}", "WARN")
+
+
+def _load_pool_cooldown():
+    try:
+        st = load_egress_state()
+        saved = st.get("poolCooldown") or {}
+        for k, v in saved.items():
+            if isinstance(v, dict) and v.get("until"):
+                _pool_cooldown.setdefault(k, {"until": float(v["until"]), "identity": v.get("identity", ""),
+                                              "retryAfter": v.get("retryAfter", 0)})
+    except Exception:
+        pass
 
 
 def active_provider(cfg):
