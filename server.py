@@ -19,6 +19,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -277,10 +278,24 @@ def load_egress_state():
         return _egress_state
 
 
+_save_lock = threading.Lock()
+
+
 def save_egress_state():
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(_egress_state, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    """Atomic write with a unique temp name: concurrent requests never share a .tmp file."""
+    with _save_lock:
+        data = json.dumps(_egress_state, indent=2, ensure_ascii=False)
+        fd, tmp = tempfile.mkstemp(dir=str(STATE_FILE.parent), prefix="egress-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, STATE_FILE)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+            raise
 
 
 def find_provider(cfg, name):
@@ -1220,6 +1235,23 @@ def _split_http_blocks(raw):
     return ("\n".join(blocks), rest) if blocks else ("", rest)
 
 
+def _payload_file(payload):
+    """Write the JSON payload to a temp file and return its path.
+    curl then reads it with --data-binary @FILE: no argv size limit (E2BIG) and
+    no stdin pipe deadlock when a long conversation is several hundred KB."""
+    fd, path = tempfile.mkstemp(prefix="pocketpool_", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(payload)
+    return path
+
+
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+
+
 def call_provider(provider, body, timeout=None):
     """Call a provider through curl; returns (status, content_type, body_bytes)."""
     global _last_retry_after
@@ -1230,7 +1262,8 @@ def call_provider(provider, body, timeout=None):
     payload = json.dumps(body)
     # floor of 5 min: heavy tasks on a big context can legitimately take longer than the old 120 s
     to = int(timeout or max(int(provider.get("timeout", 120)), 300))
-    # payload goes over stdin: a conversation can exceed Linux's ~128 KB single-argument limit (E2BIG)
+    # payload via temp file: a conversation can exceed Linux's ~128 KB single-argument limit (E2BIG)
+    pfile = _payload_file(payload)
     cmd = _curl_prefix() + ["-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "-H", "Accept: application/json",
@@ -1238,7 +1271,7 @@ def call_provider(provider, body, timeout=None):
            "--max-time", str(to + 10),
            "-D", "-",
            "-w", "\n---LARPSTATUS:%{http_code}---",
-           "--data-binary", "@-"]
+           "--data-binary", "@" + pfile]
     for _k, _v in _provider_headers(provider).items():
         cmd += ["-H", f"{_k}: {_v}"]
     if provider.get("apiKey"):
@@ -1250,7 +1283,7 @@ def call_provider(provider, body, timeout=None):
             cmd += ["-6"]
     dlog("provider", f"POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
     try:
-        r = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, timeout=to + 20, env=_curl_env())
+        r = subprocess.run(cmd, capture_output=True, timeout=to + 20, env=_curl_env())
     except FileNotFoundError:
         raise RuntimeError("curl not found. Run: pkg install curl")
     except subprocess.TimeoutExpired:
@@ -1260,10 +1293,11 @@ def call_provider(provider, body, timeout=None):
         dlog("provider", f"via tunnel gave no response (rc={r.returncode}); retrying direct once", "WARN")
         direct = [c for c in cmd if c != "-x" and c != warp_proxy and c != "-6"]
         try:
-            r = subprocess.run(direct, input=payload.encode("utf-8"), capture_output=True, timeout=to + 20, env=_curl_env())
+            r = subprocess.run(direct, capture_output=True, timeout=to + 20, env=_curl_env())
         except subprocess.TimeoutExpired:
             raise RuntimeError("request provider timeout")
 
+    _unlink_quiet(pfile)
     raw = (r.stdout or b"").decode("utf-8", "replace")
     status = 0
     m = re.search(r"---LARPSTATUS:(\d+)---", raw)
@@ -1794,10 +1828,11 @@ def _is_impersonate(binary):
 
 
 def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeout=20):
+    pfile = _payload_file(payload)
     cmd = _curl_prefix(binary) + ["-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "--connect-timeout", "10", "--max-time", str(timeout),
-           "-w", "\n---ST:%{http_code}---", "--data-binary", "@-"]
+           "-w", "\n---ST:%{http_code}---", "--data-binary", "@" + pfile]
     if headers_profile == "opencode":
         cmd += ["-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli"]
     if warp_proxy:
@@ -1806,7 +1841,8 @@ def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeou
         cmd += ["-6"]
     t0 = time.time()
     try:
-        r = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, timeout=timeout + 10, env=_curl_env())
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout + 10, env=_curl_env())
+        _unlink_quiet(pfile)
         raw = (r.stdout or b"").decode("utf-8", "replace")
         status = 0
         body = raw
@@ -1817,6 +1853,7 @@ def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeou
         err = (r.stderr or b"").decode("utf-8", "replace").strip()[-160:]
     except Exception as e:
         status, body, err = 0, "", str(e)[:160]
+    _unlink_quiet(pfile)
     return {"status": status, "ms": int((time.time() - t0) * 1000), "body": body.strip()[:160], "err": err}
 
 
@@ -1924,9 +1961,25 @@ class _Shim:
         self.wfile = cw
 
 
+def _drop_pfiles(pfiles):
+    for path in list(pfiles):
+        _unlink_quiet(path)
+    pfiles.clear()
+
+
 def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     """Relay SSE incrementally (headers dumped to a temp file, body streamed)."""
+    pfiles = []
+    try:
+        return _proxy_chat_stream_inner(handler, provider, body, cfg, transform, pfiles)
+    finally:
+        _drop_pfiles(pfiles)
+
+
+def _proxy_chat_stream_inner(handler, provider, body, cfg, transform=False, pfiles=None):
     import time as _t
+    if pfiles is None:
+        pfiles = []
     to = int(provider.get("streamTimeout") or max(int(provider.get("timeout", 120)), 900))  # 15 min floor for long generations
     base = provider.get("baseUrl", "").rstrip("/")
     url = base + "/chat/completions"
@@ -1940,13 +1993,16 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     _tries = 0
     _direct_try = False
     while True:
+        _drop_pfiles(pfiles)  # previous attempt's temp payload, if any
         warp_proxy = get_warp_proxy() if _provider_uses_warp(provider) else ""
         if _direct_try:
             warp_proxy = ""
+        pfile = _payload_file(payload)
+        pfiles.append(pfile)
         cmd = _curl_prefix() + ["-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
                "--connect-timeout", "15", "--max-time", str(to + 10),
-               "-D", "-", "--data-binary", "@-"]
+               "-D", "-", "--data-binary", "@" + pfile]
         for _k, _v in _provider_headers(provider).items():
             cmd += ["-H", f"{_k}: {_v}"]
         if auth:
@@ -1957,15 +2013,11 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                 cmd += ["-6"]
         dlog("provider", f"STREAM POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_curl_env())
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_curl_env())
         except FileNotFoundError:
+            _unlink_quiet(pfile)
             handler.send_json({"error": {"message": "curl not found. Run: pkg install curl"}}, status=502)
             return
-        try:
-            proc.stdin.write(payload.encode("utf-8"))
-            proc.stdin.close()
-        except Exception as _wex:
-            dlog("provider", f"stdin payload write failed: {_wex}", "WARN")
         # Read response headers straight from curl's stdout pipe.
         # Via an HTTP proxy the first block is the CONNECT prelude; skip it.
         out = proc.stdout
