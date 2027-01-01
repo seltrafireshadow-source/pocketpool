@@ -71,6 +71,7 @@ DEFAULT_CONFIG = {
         "warpProtocol": "wireguard",
         "autoRotate": True,           # auto-rotate on limit
         "rotateMode": "auto",          # auto | manual
+        "pauseAutoRotate": True,       # skip automatic rotations while an ADB debug session is attached
         "resumeAfterRotation": True,  # retry request after rotate
         "maxRotationsPerHour": 30,
         "wgcfBin": "wgcf",
@@ -84,6 +85,9 @@ DEFAULT_CONFIG = {
 
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+BRAND_HOST = "pocketpool.localhost"   # *.localhost resolves to loopback on Android (RFC 6761), no root needed
 
 
 def local_ip():
@@ -787,7 +791,7 @@ def rotate_warp(cfg):
     except FileNotFoundError:
         return {"ok": False, "backend": "warp",
                 "error": f"'{wgcf}' not found. Run: bash install.sh or switch backend.",
-                "hint": "install.sh memasang wgcf ke ~/.local/bin."}
+                "hint": "install.sh places wgcf in ~/.local/bin."}
     except Exception as ex:
         return {"ok": False, "backend": "warp", "error": str(ex)}
 
@@ -832,7 +836,7 @@ def rotate_warp(cfg):
         pass
 
     res = {"ok": True, "backend": "warp", "identity": new_id or ("warp-" + secrets.token_hex(8)),
-           "note": "Identitas WARP baru terdaftar."}
+           "note": "New WARP identity registered."}
     try:
         profile_text = profile_path.read_text(encoding="utf-8")
     except Exception:
@@ -874,7 +878,7 @@ def rotate_external(cfg):
     e = cfg["egress"]
     url = (e.get("externalServerUrl") or "").rstrip("/")
     if not url:
-        return {"ok": False, "backend": "external", "error": "externalServerUrl kosong."}
+        return {"ok": False, "backend": "external", "error": "externalServerUrl is empty."}
     try:
         req = urllib.request.Request(url + "/_egress/rotate", data=b"{}", method="POST",
                                      headers={"Content-Type": "application/json"})
@@ -917,7 +921,7 @@ def rotate_tor(cfg):
             except Exception:
                 continue
         return {"ok": bool(ip), "backend": "tor", "identity": "tor-circuit-" + secrets.token_hex(6),
-                "exitIp": ip, "note": "Sirkuit Tor baru."}
+                "exitIp": ip, "note": "New Tor circuit."}
     except Exception as ex:
         return {"ok": False, "backend": "tor", "error": str(ex)}
     finally:
@@ -926,6 +930,36 @@ def rotate_tor(cfg):
                 proc.terminate()
             except Exception:
                 pass
+
+
+def _debug_session_active():
+    """True while an `adb` process is attached/app running (checked via /proc, no subprocess)."""
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cl = f.read().decode("utf-8", "replace")
+            except Exception:
+                continue
+            if "adb" in cl.split("\x00")[0][-20:] or "adb" in cl.split("\x00")[0]:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def auto_rotate_allowed(cfg):
+    """Auto mode only: skip automatic rotations while a debug session is attached
+    (rotationMode=auto also respects manual override from the dashboard)."""
+    e = cfg.get("egress", {})
+    if e.get("rotateMode", "auto") != "auto":
+        return False
+    if e.get("pauseAutoRotate") and _debug_session_active():
+        dlog("rotate", "debug session detected -> auto-rotate paused", "WARN")
+        return False
+    return True
 
 
 def rotate_identity(cfg, backend=None):
@@ -951,7 +985,7 @@ def _rotate_identity_locked(cfg, backend=None):
                           "currentExitIp": _st.get("currentExitIp", ""), "burnedIps": len(_st.get("burnedIps", []))}}
     _last_rotate_at = _now
     if not hourly_cap_ok(cfg):
-        return {"ok": False, "backend": backend, "error": "Cap rotasi per jam tercapai."}
+        return {"ok": False, "backend": backend, "error": "Hourly rotation cap reached."}
 
     old_ip = load_egress_state().get("currentExitIp", "")
     if backend == "warp":
@@ -962,7 +996,7 @@ def _rotate_identity_locked(cfg, backend=None):
         res = rotate_tor(cfg)
     else:
         res = {"ok": True, "backend": "none", "identity": "identity-" + secrets.token_hex(8),
-               "note": "Backend 'none': hanya reset counter."}
+               "note": "Backend none: counters only."}
 
     st = load_egress_state()
     old_identity = st.get("currentIdentity", "")
@@ -1212,7 +1246,7 @@ def proxy_chat(handler, body):
         except Exception:
             pass
         if status == 0:
-            rot = rotate_identity(cfg)
+            rot = rotate_identity(cfg) if auto_rotate_allowed(cfg) else {"ok": False, "error": "auto-rotate paused"}
         else:
             rot = {"ok": True}
         if not rot.get("ok") and "already in progress" in str(rot.get("error", "")):
@@ -1228,7 +1262,7 @@ def proxy_chat(handler, body):
                 handler.send_json({"error": {"message": f"Failed after rotate: {e}"}}, status=502)
                 return
     # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
-    if cfg["egress"].get("rotateMode", "auto") == "auto" and detect_limit_error(status, data.decode("utf-8", "replace")):
+    if auto_rotate_allowed(cfg) and detect_limit_error(status, data.decode("utf-8", "replace")):
         dlog("chat", f"LIMIT detected (status={status}) -> rotating", "WARN")
         rot = rotate_identity(cfg)
         if rot.get("ok") and cfg["egress"].get("resumeAfterRotation", True):
@@ -1528,13 +1562,13 @@ def handle_responses(handler, body, token_name):
             except Exception as ex:
                 dlog("responses", f"fallback error: {ex}", "WARN")
     if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
-        if rotate_identity(cfg).get("ok"):
+        if auto_rotate_allowed(cfg) and rotate_identity(cfg).get("ok"):
             try:
                 status, ctype, data = call_provider(provider, chat_body)
             except Exception:
                 pass
     if status != 200:
-        if cfg["egress"].get("rotateMode", "auto") == "auto" and detect_limit_error(status, data.decode("utf-8", "replace")):
+        if auto_rotate_allowed(cfg) and detect_limit_error(status, data.decode("utf-8", "replace")):
             if rotate_identity(cfg).get("ok"):
                 try:
                     status, ctype, data = call_provider(provider, chat_body)
@@ -1612,7 +1646,7 @@ def _watchdog_loop(cfg):
                         dead = True
                 except Exception:
                     dead = True
-            if dead and cfg["egress"].get("rotateMode", "auto") == "auto":
+            if dead and auto_rotate_allowed(cfg):
                 dlog("watchdog", "tunnel unhealthy (IP/trace) -> rotating", "WARN")
                 rotate_identity(cfg, "warp")
         except Exception as ex:
@@ -1894,7 +1928,7 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                     fb_body = dict(body)
                     fb_body["model"] = (fb.get("models") or ["kilo-auto/free"])[0]
                     return proxy_chat_stream(handler, fb, fb_body, cfg, transform=transform)
-                if not retried and cfg["egress"].get("rotateMode", "auto") == "auto":
+                if not retried and auto_rotate_allowed(cfg):
                     retried = True
                     if _ra and _ra <= 150:
                         dlog("provider", f"retry-after {_ra}s is short: waiting instead of rotating")
@@ -2106,6 +2140,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:10px">
         <span class="switch"><input type="checkbox" id="eAuto"><label for="eAuto" style="margin:0">Auto-rotate on limit</label></span>
         <span class="switch"><input type="checkbox" id="eResume"><label for="eResume" style="margin:0">Retry after rotate</label></span>
+        <span class="switch"><input type="checkbox" id="ePause"><label for="ePause" style="margin:0">Pause auto-rotate while debugging (ADB)</label></span>
       </div>
       <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Save egress</button></div>
     </div>
@@ -2194,7 +2229,7 @@ async function doPools(){
 async function refresh(){
   CFG=await api("/api/config");const st=await api("/api/status");
   $("#pillUrl").textContent=st.url;$("#stTokens").textContent=CFG.tokens.length;$("#stPort").textContent=CFG.settings.port;
-  const hn=(CFG.settings.displayName||"").trim();$("#epUrl").textContent=hn?("http://"+hn+":"+st.port+"/v1"):st.url+"/v1";$("#epUrl2").textContent=$("#epUrl").textContent;$("#sName").value=CFG.settings.displayName||"";$("#sAutoUp").checked=CFG.settings.autoUpdate!==false;
+  const hn=(CFG.settings.displayName||"").trim()||"pocketpool.localhost";$("#epUrl").textContent="http://"+hn+":"+st.port+"/v1";$("#epUrl2").textContent=$("#epUrl").textContent;$("#sName").value=CFG.settings.displayName||"";$("#sAutoUp").checked=CFG.settings.autoUpdate!==false;
   renderTokens();renderActivity(st.activity||[]);await refreshEgress();
 }
 async function refreshEgress(){
@@ -2204,7 +2239,7 @@ async function refreshEgress(){
   $("#egExitIp").textContent=s.currentExitIp||EG.currentPublicIp||"—";$("#egCount").textContent=(s.hourlyCount||0)+" / "+(e.maxRotationsPerHour||30);
   $("#egBurned").textContent=(s.burnedIps||[]).length;$("#egRequests").textContent=(s.usage?.requests||0);
   $("#eBackend").value=e.backend||"warp";$("#eMode").value=e.rotateMode||"auto";$("#eCap").value=e.maxRotationsPerHour||30;$("#eWgcf").value=e.wgcfBin||"wgcf";$("#eLarp").value=e.externalServerUrl||"";
-  $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;
+  $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;$("#ePause").checked=e.pauseAutoRotate!==false;
   const tr=$("#tblRot tbody");tr.innerHTML="";(s.rotations||[]).slice().reverse().slice(0,30).forEach(r=>{const row=document.createElement("tr");row.innerHTML=`<td>${fmtTime(r.time)}</td><td>${r.backend}</td><td><code>${(r.newIdentity||"—").slice(0,24)}</code></td><td>${r.outcome}${r.error?" — "+r.error:""}</td>`;tr.appendChild(row);});
 }
 function copyText(s){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(()=>toast("Copied to clipboard")).catch(()=>fallbackCopy(s));}else fallbackCopy(s);}
@@ -2219,7 +2254,7 @@ async function doRestart(){if(!confirm("Restart server now?"))return;try{await a
 async function doUpdate(){$("#updResult").textContent="Updating...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"up to date"):("Failed: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update failed",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Failed: "+e.message;}}
 async function doProbe(){$("#probeResult").textContent="Probing...";try{const r=await api("/api/probe");$("#probeResult").textContent=`backend=${r.backend} · ip=${r.ip} · warpRunning=${r.wireproxyRunning}`;}catch(e){$("#probeResult").textContent="Failed: "+e.message;}}
 async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();CFG.settings.autoUpdate=$("#sAutoUp").checked;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Saved (restart to change port)");refresh();}
-async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress saved");refreshEgress();}
+async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,pauseAutoRotate:$("#ePause").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress saved");refreshEgress();}
 async function doResetRotate(){if(!confirm("Reset counters + rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counters reset. Rotation: <b>"+(r.rotation?.ok?"OK":"FAILED")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 async function doRotate(){if(!confirm("Rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"FAILED")+"</b> — "+(r.identity||r.error||"");toast("Rotation done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 
@@ -2306,7 +2341,8 @@ class Handler(BaseHTTPRequestHandler):
             mins, secs = divmod(int(up.total_seconds()), 60)
             bh, bp = self.server.server_address[0], self.server.server_address[1]
             shown = "localhost" if bh in ("0.0.0.0", "") else bh
-            return self.send_json({"version": VERSION, "host": bh, "port": bp, "url": f"http://{local_ip()}:{bp}",
+            return self.send_json({"version": VERSION, "host": bh, "port": bp,
+                                   "url": f"http://{BRAND_HOST}:{bp}", "ipUrl": f"http://{local_ip()}:{bp}",
                                    "localUrl": f"http://{shown}:{bp}", "uptime": f"{mins}m {secs}s",
                                    "tokens": len(cfg["tokens"]), "providers": len(cfg["providers"]),
                                    "pools": [p.get("name") for p in cfg["providers"]], "activity": _activity[-20:]})
@@ -2474,7 +2510,10 @@ def main():
             print(f"  [update] {u['before']} -> {u['after']}")
     if cfg["egress"].get("backend", "warp") == "warp":
         kill_stale_wireproxy(cfg)
-        threading.Thread(target=lambda: rotate_identity(cfg, "warp"), daemon=True).start()  # warm-up WARP in background
+        if get_warp_proxy():
+            dlog("warp", "tunnel already up; warm-up rotation skipped")
+        else:
+            threading.Thread(target=lambda: rotate_identity(cfg, "warp"), daemon=True).start()  # cold start only
         threading.Thread(target=_watchdog_loop, args=(cfg,), daemon=True).start()
     host = args.host or cfg["settings"].get("host", "0.0.0.0")
     port = args.port or cfg["settings"].get("port", 8080)
@@ -2484,8 +2523,8 @@ def main():
     print("=" * 58)
     print(f"  {BRAND}  v" + VERSION)
     print("=" * 58)
-    print(f"  Dashboard : http://localhost:{port}  or  http://{ip}:{port}")
-    print(f"  API CLI   : http://{ip}:{port}/v1")
+    print(f"  Dashboard : http://{BRAND_HOST}:{port}  (same as http://{ip}:{port})")
+    print(f"  API CLI   : http://{BRAND_HOST}:{port}/v1")
     print(f"  Provider  : OpenCode Free  |  Backend: {cfg['egress'].get('backend')}")
     print("-" * 58)
     if cfg["tokens"]:
