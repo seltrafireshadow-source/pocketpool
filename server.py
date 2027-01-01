@@ -978,20 +978,26 @@ def rotate_tor(cfg):
 
 
 def _debug_session_active():
-    """True while an `adb` process is attached/app running (checked via /proc, no subprocess)."""
-    try:
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
+    """True while an ADB session is attached (adb server listens on 127.0.0.1:5037 = 0x13AD)."""
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, "r") as f:
+                lines = f.readlines()[1:]
+        except Exception:
+            continue
+        for ln in lines:
+            parts = ln.split()
+            if len(parts) < 4:
+                continue
+            local, state = parts[1], parts[3]
+            if state != "0A":  # LISTEN
                 continue
             try:
-                with open(f"/proc/{pid}/cmdline", "rb") as f:
-                    cl = f.read().decode("utf-8", "replace")
+                port = int(local.split(":")[1], 16)
             except Exception:
                 continue
-            if "adb" in cl.split("\x00")[0][-20:] or "adb" in cl.split("\x00")[0]:
+            if port == 5037:
                 return True
-    except Exception:
-        pass
     return False
 
 
