@@ -586,13 +586,33 @@ def _start_wireproxy_once(cfg, profile_text):
     }
 
 
+def _proxy_port_alive(proxy_url):
+    try:
+        u = urlparse(proxy_url)
+        host = u.hostname or "127.0.0.1"
+        port = int(u.port or 80)
+        with socket.create_connection((host, port), timeout=2):
+            return True
+    except Exception:
+        return False
+
+
 def get_warp_proxy():
     with _wireproxy_lock:
-        if _wireproxy.get("adopted") and _wireproxy.get("proxy_url"):
-            return _wireproxy["proxy_url"]
+        url = _wireproxy.get("proxy_url") or ""
+        if not url:
+            return ""
+        if _wireproxy.get("adopted"):
+            # adopted from a previous run: trust it only while the port still answers
+            if _proxy_port_alive(url):
+                return url
+            _wireproxy["adopted"] = False
+            _wireproxy["proxy_url"] = ""
+            dlog("warp", f"adopted tunnel {url} is gone; dropping it", "WARN")
+            return ""
         p = _wireproxy.get("proc")
         if p and p.poll() is None:
-            return _wireproxy.get("proxy_url", "")
+            return url
     return ""
 
 
@@ -986,8 +1006,18 @@ def rotate_tor(cfg):
 _auto_rotate_paused_until = 0.0
 
 
+def _paused_until():
+    global _auto_rotate_paused_until
+    if _auto_rotate_paused_until <= 0:
+        try:
+            _auto_rotate_paused_until = float(load_egress_state().get("autoRotatePausedUntil") or 0)
+        except Exception:
+            _auto_rotate_paused_until = 0.0
+    return _auto_rotate_paused_until
+
+
 def pause_auto_rotate(minutes=30):
-    """Pause automatic rotations for N minutes (used while debugging over ADB)."""
+    """Pause automatic rotations for N minutes (used while debugging over ADB). Survives restarts."""
     global _auto_rotate_paused_until
     try:
         m = float(minutes)
@@ -995,13 +1025,30 @@ def pause_auto_rotate(minutes=30):
         m = 30.0
     m = max(0.5, min(m, 24 * 60))
     _auto_rotate_paused_until = time.time() + m * 60
+    try:
+        st = load_egress_state()
+        st["autoRotatePausedUntil"] = _auto_rotate_paused_until
+        save_egress_state()
+    except Exception as ex:
+        dlog("rotate", f"could not persist pause: {ex}", "WARN")
     dlog("rotate", f"auto-rotate paused for {m:g} min (debug session)")
     return {"pausedUntil": datetime.fromtimestamp(_auto_rotate_paused_until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "minutes": m}
 
 
+def resume_auto_rotate():
+    global _auto_rotate_paused_until
+    _auto_rotate_paused_until = 0.0
+    try:
+        st = load_egress_state()
+        st.pop("autoRotatePausedUntil", None)
+        save_egress_state()
+    except Exception:
+        pass
+
+
 def auto_rotate_paused():
-    return time.time() < _auto_rotate_paused_until
+    return time.time() < _paused_until()
 
 
 def auto_rotate_allowed(cfg):
@@ -1314,6 +1361,24 @@ def proxy_chat(handler, body):
             except Exception as e:
                 handler.send_json({"error": {"message": f"Failed after rotate: {e}"}}, status=502)
                 return
+    # Tunnel is dead and rotation is not allowed right now: the fallback free pool still works
+    if status == 0:
+        fb = fallback_provider(cfg, exclude=provider)
+        if fb and not _provider_uses_warp(fb):
+            fb_body = dict(body)
+            fb_body["model"] = (fb.get("models") or ["kilo-auto/free"])[0]
+            fb_body.pop("_tokenName", None)
+            dlog("chat", f"tunnel unavailable and rotation blocked; falling back to {fb['name']}")
+            try:
+                fst, fct, fdata = call_provider(fb, fb_body)
+                if fst == 200:
+                    status, ctype, data = fst, fct, fdata
+                    provider = fb
+                    body = fb_body
+                else:
+                    dlog("chat", f"fallback {fb['name']} failed status={fst}", "WARN")
+            except Exception as ex:
+                dlog("chat", f"fallback {fb['name']} error: {ex}", "WARN")
     # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
     if auto_rotate_allowed(cfg) and detect_limit_error(status, data.decode("utf-8", "replace")):
         dlog("chat", f"LIMIT detected (status={status}) -> rotating", "WARN")
@@ -1948,18 +2013,30 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
             except Exception:
                 pass
             _tries += 1
-            dlog("chat", f"stream connect failed (status=0) try={_tries} -> rotating tunnel", "WARN")
+            dlog("chat", f"stream connect failed (status=0) try={_tries} -> tunnel repair", "WARN")
             if _tries == 1:
                 continue
-            rot = rotate_identity(cfg)
-            if not rot.get("ok") and "already in progress" in str(rot.get("error", "")):
-                for _ in range(40):
-                    if not _rotate_lock.locked():
-                        break
-                    _t.sleep(0.5)
-                rot = {"ok": True}
+            rot = {"ok": False}
+            if auto_rotate_allowed(cfg):
+                rot = rotate_identity(cfg)
+                if not rot.get("ok") and "already in progress" in str(rot.get("error", "")):
+                    for _ in range(40):
+                        if not _rotate_lock.locked():
+                            break
+                        _t.sleep(0.5)
+                    rot = {"ok": True}
+            else:
+                dlog("chat", "tunnel down but auto-rotate is paused", "WARN")
             if rot.get("ok") and _tries <= 3:
                 continue
+            # Still down: use the other free pool (Kilo Free goes direct, no tunnel needed)
+            fb = fallback_provider(cfg, exclude=provider)
+            if fb and not _switched and not _provider_uses_warp(fb):
+                _switched = True
+                fb_body = dict(body)
+                fb_body["model"] = (fb.get("models") or ["kilo-auto/free"])[0]
+                dlog("chat", f"tunnel down; falling back to {fb['name']} direct")
+                return proxy_chat_stream(handler, fb, fb_body, cfg, transform=transform)
             handler.send_json({"error": {"message": "Provider connection failed via tunnel"}}, status=502)
             return
         if status >= 400:
@@ -2408,7 +2485,7 @@ class Handler(BaseHTTPRequestHandler):
             st = load_egress_state()
             return self.send_json({"egress": cfg["egress"], "state": st,
                                    "autoRotatePaused": auto_rotate_paused(),
-                                   "pausedUntil": (datetime.fromtimestamp(_auto_rotate_paused_until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                   "pausedUntil": (datetime.fromtimestamp(_paused_until(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                                                    if auto_rotate_paused() else ""),
                                    "currentPublicIp": st.get("currentExitIp") or probe_exit_ip()})
         if path == "/api/pools":
@@ -2505,8 +2582,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             return self.send_json({"ok": True, **pause_auto_rotate(body.get("minutes", 30))})
         if path == "/api/egress/resume":
-            global _auto_rotate_paused_until
-            _auto_rotate_paused_until = 0.0
+            resume_auto_rotate()
             dlog("rotate", "auto-rotate resumed")
             return self.send_json({"ok": True, "paused": False})
         if path == "/api/egress/rotate":
