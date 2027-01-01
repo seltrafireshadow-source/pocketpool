@@ -51,7 +51,7 @@ DEFAULT_CONFIG = {
             "name": "OpenCode Free",
             "baseUrl": "https://opencode.ai/inference/openai/v1",
             "apiKey": "",  # free models need no API key
-            "models": ["big-pickle", "deepseek-v4.1-flash-free", "beam-free"],
+            "models": ["big-pickle", "deepseek-v4.1-flash-free", "mimo-v2.6-flash-free"],
             "isDefault": True,
             "timeout": 120,
         },
@@ -234,10 +234,17 @@ def load_config():
                 for dp in DEFAULT_CONFIG["providers"]:
                     if dp["name"] not in have:
                         cfg.setdefault("providers", []).append(dp)
+                # Retired upstream models are dropped from the saved provider lists
+                retired = {"beam-free"}
+                for prov in cfg.get("providers", []):
+                    models = prov.get("models") or []
+                    kept = [m for m in models if m not in retired]
+                    if kept != models:
+                        prov["models"] = kept
                 _config = cfg
                 return _config
             except Exception as e:
-                print(f"[warn] config.json rusak, pakai default: {e}", file=sys.stderr)
+                print(f"[warn] config.json unreadable, using defaults: {e}", file=sys.stderr)
         _config = json.loads(json.dumps(DEFAULT_CONFIG))
         save_config()
         return _config
