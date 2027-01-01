@@ -240,6 +240,12 @@ def load_config():
                     kept = [m for m in models if m not in retired]
                     if kept != models:
                         prov["models"] = kept
+                # muse-ember-1.1-free is part of the default 4-model set; add it once to older configs
+                for prov in cfg.get("providers", []):
+                    if prov.get("name") == "OpenCode Free":
+                        models = prov.get("models") or []
+                        if "muse-ember-1.1-free" not in models and "beam-free" not in models:
+                            prov["models"] = models + ["muse-ember-1.1-free"]
                 _config = cfg
                 return _config
             except Exception as e:
