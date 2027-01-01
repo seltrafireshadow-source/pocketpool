@@ -92,7 +92,7 @@ Make it executable: `chmod +x ~/.termux/boot/start-pocketpool`.
 
 | Pool | Endpoint | Models | Needs a key? |
 | --- | --- | --- | --- |
-| **OpenCode Free** (primary) | `https://opencode.ai/inference/openai/v1` | `big-pickle`, `deepseek-v4.1-flash-free`, `beam-free` | no |
+| **OpenCode Free** (primary) | `https://opencode.ai/inference/openai/v1` | `big-pickle`, `deepseek-v4.1-flash-free`, `muse-ember-1.1-free` | no |
 | **Kilo Free** (fallback) | `https://api.kilo.ai/api/gateway` | `kilo-auto/free` | no |
 
 Both use the **shared anonymous free pool**, so they can be temporarily empty. That is not a
@@ -101,6 +101,8 @@ pool tells you when it resets. PocketPool handles it like this:
 
 1. Ask **OpenCode Free** first.
 2. If it refuses with a free-limit error, ask **Kilo Free** (usually answers immediately).
+   PocketPool remembers the `Retry-After` value, so while OpenCode Free is cooling down the
+   four model names above are routed straight to Kilo Free - no wasted request, no rotation.
 3. Only if both are empty, and rotation mode is `auto`, rotate WARP and try again - and if
    the pool said `Retry-After` is short, wait for the reset instead of burning a rotation.
 
