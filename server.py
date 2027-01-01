@@ -449,7 +449,7 @@ def hourly_cap_ok(cfg):
 
 
 # --- wireproxy (WARP tunnel -> local HTTP proxy) ---
-_wireproxy = {"proc": None, "proxy_url": "", "conf_path": "", "lastError": ""}
+_wireproxy = {"proc": None, "proxy_url": "", "conf_path": "", "lastError": "", "adopted": False}
 _wireproxy_lock = threading.Lock()
 _rotate_lock = threading.Lock()
 _last_rotate_at = 0.0
@@ -540,6 +540,7 @@ def _start_wireproxy_once(cfg, profile_text):
         return {"ok": False, "error": str(ex)}
 
     proxy_url = f"http://127.0.0.1:{http_port}"
+    _wireproxy["adopted"] = False
     with _wireproxy_lock:
         _wireproxy["proc"] = proc
         _wireproxy["proxy_url"] = proxy_url
@@ -581,6 +582,8 @@ def _start_wireproxy_once(cfg, profile_text):
 
 def get_warp_proxy():
     with _wireproxy_lock:
+        if _wireproxy.get("adopted") and _wireproxy.get("proxy_url"):
+            return _wireproxy["proxy_url"]
         p = _wireproxy.get("proc")
         if p and p.poll() is None:
             return _wireproxy.get("proxy_url", "")
@@ -758,6 +761,32 @@ def _free_port():
         return s.getsockname()[1]
     finally:
         s.close()
+
+
+def _find_live_wireproxy(cfg):
+    """Return '127.0.0.1:PORT' if the previous run's wireproxy is still alive and healthy."""
+    try:
+        conf = egress_data_dir(cfg) / "wireproxy.conf"
+        txt = conf.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+    m = re.search(r"(?im)^\[http\]\s*\n\s*BindAddress\s*=\s*127\.0\.0\.1:(\d+)", txt)
+    if not m:
+        return ""
+    port = m.group(1)
+    r = subprocess.run(["pgrep", "-f", str(egress_data_dir(cfg) / "wireproxy.conf")], capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        return ""
+    # confirm the listener answers
+    try:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"}))
+        req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace", headers={"User-Agent": "pocketpool"})
+        body = op.open(req, timeout=8).read().decode("utf-8", "replace")
+        if "warp=on" in body:
+            return f"http://127.0.0.1:{port}"
+    except Exception:
+        pass
+    return ""
 
 
 def kill_stale_wireproxy(cfg):
@@ -2525,10 +2554,16 @@ def main():
         if u.get("ok") and u.get("changed"):
             print(f"  [update] {u['before']} -> {u['after']}")
     if cfg["egress"].get("backend", "warp") == "warp":
-        kill_stale_wireproxy(cfg)
-        if get_warp_proxy():
-            dlog("warp", "tunnel already up; warm-up rotation skipped")
+        live = _find_live_wireproxy(cfg)
+        if live:
+            # reuse the tunnel from the previous run: no WARP registration, no IP change
+            _wireproxy.update(proc=None, proxy_url=live, adopted=True)
+            dlog("warp", f"reusing live tunnel {live}; warm-up rotation skipped")
+            healthy = True
         else:
+            healthy = False
+        if not healthy:
+            kill_stale_wireproxy(cfg)
             threading.Thread(target=lambda: rotate_identity(cfg, "warp"), daemon=True).start()  # cold start only
         threading.Thread(target=_watchdog_loop, args=(cfg,), daemon=True).start()
     host = args.host or cfg["settings"].get("host", "0.0.0.0")
