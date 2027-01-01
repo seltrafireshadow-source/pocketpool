@@ -2,8 +2,8 @@
 
 **Unlimited AI pool for your phone (Termux / Android).**
 
-PocketPool is not LarpCode. It's an independent tool built for phones / Android that
-borrows only one of LarpCode's ideas — the unlimited AI pool — and leaves the rest behind.
+PocketPool is inspired by LarpCode. It is an independent tool built for phones / Android
+that borrows only one of LarpCode's ideas — the AI usage token pool, for free.
 
 ## What you get
 
@@ -19,7 +19,6 @@ borrows only one of LarpCode's ideas — the unlimited AI pool — and leaves th
   time and waits instead of rotating pointlessly.
 - **Auto-update** (`git pull`) — you never re-download.
 - **Connection self-test** and a verbose debug log for diagnosing anything.
-- **100% local** — your keys and settings stay on your device.
 
 ## Quick start (if you already have Termux + python + git)
 
@@ -30,7 +29,7 @@ bash install.sh
 bash start.sh
 ```
 
-Then open **http://localhost:8080**.
+Then open **http://pocketpool.localhost:8080** (same as `http://localhost:8080`).
 Quick check (pool status + one real chat request):
 ```bash
 python3 check.py
@@ -67,7 +66,7 @@ bash install.sh
 bash start.sh
 ```
 
-**Step 7 — Open** **http://localhost:8080** in your browser.
+**Step 7 — Open** **http://pocketpool.localhost:8080** in your browser.
 
 ## Run it again later (after Termux was closed)
 
@@ -76,7 +75,7 @@ The server stops when Termux closes. To use it again:
 1. Open **Termux**.
 2. `cd pocketpool`
 3. `bash start.sh`
-4. Open **http://localhost:8080**.
+4. Open **http://pocketpool.localhost:8080**.
 
 Your API Keys & settings are saved, so nothing is lost.
 
@@ -114,7 +113,8 @@ actually answered, and the reset countdown when a pool is empty.
 
 ## Connect your phone CLI / agent
 
-- **Base URL:** `http://localhost:8080/v1` (or `http://<display-name-or-ip>:8080/v1`).
+- **Base URL:** `http://pocketpool.localhost:8080/v1` (or use your phone IP, e.g.
+  `http://192.168.1.8:8080/v1`, from another device on the same Wi-Fi).
 - **API key:** the key you create in the dashboard (tab **API Keys**).
 - Both endpoints work: `/v1/chat/completions` and `/v1/responses`.
 
@@ -133,4 +133,5 @@ start.sh           # run the server
 .gitignore         # config.json & egress-state.json are not committed
 ```
 
-`config.json` and `egress-state.json` are created automatically and are git-ignored.
+`config.json` and `egress-state.json` are created automatically and are git-ignored and
+stay on your device.
