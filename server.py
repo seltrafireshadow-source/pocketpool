@@ -1204,6 +1204,71 @@ def _provider_uses_warp(provider):
     return "opencode.ai" in (provider.get("baseUrl") or "").lower()
 
 
+_KILO_TEXT_CHAIN = ["kilo-auto/free", "upstage/solar-mini-4-5-free", "reflection/beam-contributor",
+                    "stealth/glyph-cluster", "nvidia/nemotron-3.5-lightning:free"]
+_KILO_VISION_CHAIN = ["particle-ai/particle-1:free", "nvidia/nemotron-3.5-super-vl:free",
+                      "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "openrouter/free"]
+_KILO_RETRY_STATUSES = (400, 404, 413, 422, 429, 503)
+
+
+def _is_kilo(provider):
+    return "kilo.ai" in (provider.get("baseUrl") or "").lower()
+
+
+def _body_has_image(body):
+    for m in body.get("messages") or []:
+        c = m.get("content")
+        if isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+                    return True
+    return False
+
+
+def _kilo_model_chain(provider, body):
+    """Kilo candidate models in order. With an image, only vision models work:
+    kilo-auto/free is a text-only router. Without one, the router goes first and
+    the plain text models follow; a refusal retries the next model because
+    kilo-auto occasionally lands on an upstream with a strict content filter."""
+    if not _is_kilo(provider):
+        return [body.get("model") or (provider.get("models") or [""])[0]]
+    if _body_has_image(body):
+        # vision only: kilo-auto/free (and the plain text models) cannot read images
+        chain = list(_KILO_VISION_CHAIN)
+        for m in (provider.get("models") or []):
+            if m and m not in chain and m != "kilo-auto/free":
+                chain.insert(0, m)
+        return chain
+    chain = list(_KILO_TEXT_CHAIN)
+    for m in (provider.get("models") or []):
+        if m and m not in chain:
+            chain.insert(0, m)
+    return chain
+
+
+def _call_with_chain(provider, body, timeout=None):
+    """call_provider with per-model retry on the Kilo gateway.
+    Returns (status, ctype, data, model_used)."""
+    chain = _kilo_model_chain(provider, body)
+    if not _is_kilo(provider):
+        st, ct, data = call_provider(provider, body, timeout=timeout)
+        return st, ct, data, body.get("model")
+    last = (0, "application/json", b"", body.get("model"))
+    for i, model in enumerate(chain):
+        b = dict(body)
+        b["model"] = model
+        st, ct, data = call_provider(provider, b, timeout=timeout)
+        last = (st, ct, data, model)
+        if st == 200:
+            if i:
+                dlog("pool", f"Kilo answered with fallback model {model} after {i} refusal(s)")
+            return last
+        if st not in _KILO_RETRY_STATUSES or i == len(chain) - 1:
+            break
+        dlog("pool", f"Kilo model {model} refused status={st}; trying {chain[i + 1]}", "WARN")
+    return last
+
+
 def _split_http_blocks(raw):
     """Return (headers_text, body_text) from `curl -D -` output.
 
@@ -1352,7 +1417,10 @@ def proxy_chat(handler, body):
         return proxy_chat_stream(handler, provider, body, cfg)
 
     def do_request():
-        return call_provider(provider, body)
+        st, ct, data, used = _call_with_chain(provider, body)
+        if used:
+            body["model"] = used
+        return st, ct, data
 
     try:
         status, ctype, data = do_request()
@@ -1369,8 +1437,10 @@ def proxy_chat(handler, body):
             fb_body.pop("_tokenName", None)
             dlog("chat", f"pool {provider['name']} refused (status={status}); falling back to {fb['name']}")
             try:
-                fst, fct, fdata = call_provider(fb, fb_body)
+                fst, fct, fdata, _fused = _call_with_chain(fb, fb_body)
                 if fst == 200:
+                    if _fused:
+                        fb_body["model"] = _fused
                     handler.send_response(200)
                     handler.send_header("Content-Type", fct)
                     handler.send_header("Access-Control-Allow-Origin", "*")
@@ -1386,7 +1456,7 @@ def proxy_chat(handler, body):
             except Exception as ex:
                 dlog("chat", f"fallback {fb['name']} error: {ex}", "WARN")
 
-    if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
+    if status == 0 and cfg["egress"].get("backend") not in (None, "none") and _provider_uses_warp(provider):
         dlog("chat", "provider connect failed (status=0) -> rotating tunnel", "WARN")
         rot = {"ok": False}
         try:
@@ -1418,8 +1488,10 @@ def proxy_chat(handler, body):
             fb_body.pop("_tokenName", None)
             dlog("chat", f"tunnel unavailable and rotation blocked; falling back to {fb['name']}")
             try:
-                fst, fct, fdata = call_provider(fb, fb_body)
+                fst, fct, fdata, _fused = _call_with_chain(fb, fb_body)
                 if fst == 200:
+                    if _fused:
+                        fb_body["model"] = _fused
                     status, ctype, data = fst, fct, fdata
                     provider = fb
                     body = fb_body
@@ -1427,8 +1499,8 @@ def proxy_chat(handler, body):
                     dlog("chat", f"fallback {fb['name']} failed status={fst}", "WARN")
             except Exception as ex:
                 dlog("chat", f"fallback {fb['name']} error: {ex}", "WARN")
-    # Auto-rotate saat kena limit (429/403/402 atau pesan limit)
-    if auto_rotate_allowed(cfg) and detect_limit_error(status, data.decode("utf-8", "replace")):
+    # Auto-rotate on a limit only for the pool that actually uses the tunnel
+    if auto_rotate_allowed(cfg) and _provider_uses_warp(provider) and detect_limit_error(status, data.decode("utf-8", "replace")):
         dlog("chat", f"LIMIT detected (status={status}) -> rotating", "WARN")
         rot = rotate_identity(cfg)
         if rot.get("ok") and cfg["egress"].get("resumeAfterRotation", True):
@@ -1517,12 +1589,27 @@ def _responses_to_messages(body):
                 text = content
             elif isinstance(content, list):
                 parts = []
+                images = []
                 for p in content:
-                    if isinstance(p, dict) and p.get("type") in ("input_text", "text", "output_text"):
-                        parts.append(p.get("text", ""))
+                    if isinstance(p, dict):
+                        pt = p.get("type")
+                        if pt in ("input_text", "text", "output_text"):
+                            parts.append(p.get("text", ""))
+                        elif pt in ("input_image", "image_url", "image"):
+                            # keep images for vision models: Responses input_image -> chat image_url part
+                            url = p.get("image_url") or p.get("url")
+                            if isinstance(url, dict):
+                                url = url.get("url")
+                            if url:
+                                images.append({"type": "image_url", "image_url": {"url": url}})
                     elif isinstance(p, str):
                         parts.append(p)
                 text = "\n".join(parts)
+                if images:
+                    # a text-only model cannot read this: _body_has_image() picks a vision chain
+                    chat_parts = ([{"type": "text", "text": text}] if text else []) + images
+                    msgs.append({"role": role, "content": chat_parts})
+                    continue
             else:
                 text = str(content or "")
             msgs.append({"role": role, "content": text})
@@ -1710,7 +1797,9 @@ def handle_responses(handler, body, token_name):
         chat_body["_tokenName"] = token_name
         return proxy_chat_stream(handler, provider, chat_body, cfg, transform=True)
     try:
-        status, ctype, data = call_provider(provider, chat_body)
+        status, ctype, data, _used = _call_with_chain(provider, chat_body)
+        if _used:
+            chat_body["model"] = _used
     except Exception as e:
         handler.send_json({"error": {"message": f"Failed to reach provider: {e}"}}, status=502)
         return
@@ -1721,23 +1810,23 @@ def handle_responses(handler, body, token_name):
             fb_body["model"] = (fb.get("models") or ["kilo-auto/free"])[0]
             dlog("responses", f"pool {provider['name']} refused (status={status}); falling back to {fb['name']}")
             try:
-                fst, fct, fdata = call_provider(fb, fb_body)
+                fst, fct, fdata, _fused = _call_with_chain(fb, fb_body)
                 if fst == 200:
                     status, ctype, data, provider = fst, fct, fdata, fb
-                    chat_body["model"] = fb_body["model"]
+                    chat_body["model"] = _fused or fb_body["model"]
             except Exception as ex:
                 dlog("responses", f"fallback error: {ex}", "WARN")
-    if status == 0 and cfg["egress"].get("backend") not in (None, "none"):
+    if status == 0 and cfg["egress"].get("backend") not in (None, "none") and _provider_uses_warp(provider):
         if auto_rotate_allowed(cfg) and rotate_identity(cfg).get("ok"):
             try:
-                status, ctype, data = call_provider(provider, chat_body)
+                status, ctype, data, _used = _call_with_chain(provider, chat_body)
             except Exception:
                 pass
     if status != 200:
-        if auto_rotate_allowed(cfg) and detect_limit_error(status, data.decode("utf-8", "replace")):
+        if auto_rotate_allowed(cfg) and _provider_uses_warp(provider) and detect_limit_error(status, data.decode("utf-8", "replace")):
             if rotate_identity(cfg).get("ok"):
                 try:
-                    status, ctype, data = call_provider(provider, chat_body)
+                    status, ctype, data, _used = _call_with_chain(provider, chat_body)
                 except Exception:
                     pass
         if status != 200:
@@ -1983,6 +2072,10 @@ def _proxy_chat_stream_inner(handler, provider, body, cfg, transform=False, pfil
     to = int(provider.get("streamTimeout") or max(int(provider.get("timeout", 120)), 900))  # 15 min floor for long generations
     base = provider.get("baseUrl", "").rstrip("/")
     url = base + "/chat/completions"
+    chain = _kilo_model_chain(provider, body) if _is_kilo(provider) else [body.get("model") or ""]
+    _mi = 0
+    if chain and chain[0]:
+        body["model"] = chain[0]
     payload = json.dumps(body)
     if provider.get("apiKey"):
         auth = "Bearer " + provider["apiKey"]
@@ -2121,6 +2214,12 @@ def _proxy_chat_stream_inner(handler, provider, body, cfg, transform=False, pfil
             dlog("provider", f"stream provider refused status={status} retryAfter={_ra}s provider={provider['name']}", "WARN")
             if status == 429:
                 _note_pool_cooldown(provider.get("name", "?"), _ra)
+            if _is_kilo(provider) and status in _KILO_RETRY_STATUSES and _mi + 1 < len(chain):
+                _mi += 1
+                dlog("pool", f"Kilo model {body.get('model')} refused status={status}; trying {chain[_mi]}", "WARN")
+                body["model"] = chain[_mi]
+                payload = json.dumps(body)
+                continue
             if _is_free_limit:
                 fb = fallback_provider(cfg, exclude=provider)
                 if fb and not _switched:
