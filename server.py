@@ -363,9 +363,25 @@ _debug_mem = []
 _debug_lock = threading.Lock()
 
 
+def _log_safe(text):
+    """One log line: strip control bytes so the log stays plain text (grep-friendly)."""
+    out = []
+    for ch in str(text):
+        o = ord(ch)
+        if ch == "\n" or ch == "\t":
+            out.append(" ")
+        elif ch == "\r":
+            continue
+        elif o < 32 or o == 127:
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def dlog(comp, msg, level="INFO"):
     """Detailed debug log -> debug.log + in-memory buffer (GET /api/debug)."""
-    line = f"[{now_iso()}] [{level}] [{comp}] {msg}"
+    line = f"[{now_iso()}] [{level}] [{comp}] {_log_safe(msg)}"
     with _debug_lock:
         _debug_mem.append(line)
         if len(_debug_mem) > 500:
