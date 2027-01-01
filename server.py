@@ -87,7 +87,7 @@ def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-BRAND_HOST = "pocketpool.localhost"   # *.localhost resolves to loopback on Android (RFC 6761), no root needed
+BRAND_HOST = "localhost"   # short and always resolves on Android
 
 
 def local_ip():
@@ -2280,7 +2280,7 @@ async function doPools(){
 async function refresh(){
   CFG=await api("/api/config");const st=await api("/api/status");
   $("#pillUrl").textContent=st.url;$("#stTokens").textContent=CFG.tokens.length;$("#stPort").textContent=CFG.settings.port;
-  const hn=(CFG.settings.displayName||"").trim()||"pocketpool.localhost";$("#epUrl").textContent="http://"+hn+":"+st.port+"/v1";$("#epUrl2").textContent=$("#epUrl").textContent;$("#sName").value=CFG.settings.displayName||"";$("#sAutoUp").checked=CFG.settings.autoUpdate!==false;
+  const hn=(CFG.settings.displayName||"").trim()||"localhost";$("#epUrl").textContent="http://"+hn+":"+st.port+"/v1";$("#epUrl2").textContent=$("#epUrl").textContent;$("#sName").value=CFG.settings.displayName||"";$("#sAutoUp").checked=CFG.settings.autoUpdate!==false;
   renderTokens();renderActivity(st.activity||[]);await refreshEgress();
 }
 async function refreshEgress(){
