@@ -1228,7 +1228,9 @@ def call_provider(provider, body, timeout=None):
         raise ValueError("provider baseUrl is empty")
     url = base + "/chat/completions"
     payload = json.dumps(body)
-    to = int(timeout or provider.get("timeout", 120))
+    # floor of 5 min: heavy tasks on a big context can legitimately take longer than the old 120 s
+    to = int(timeout or max(int(provider.get("timeout", 120)), 300))
+    # payload goes over stdin: a conversation can exceed Linux's ~128 KB single-argument limit (E2BIG)
     cmd = _curl_prefix() + ["-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "-H", "Accept: application/json",
@@ -1236,7 +1238,7 @@ def call_provider(provider, body, timeout=None):
            "--max-time", str(to + 10),
            "-D", "-",
            "-w", "\n---LARPSTATUS:%{http_code}---",
-           "-d", payload]
+           "--data-binary", "@-"]
     for _k, _v in _provider_headers(provider).items():
         cmd += ["-H", f"{_k}: {_v}"]
     if provider.get("apiKey"):
@@ -1248,7 +1250,7 @@ def call_provider(provider, body, timeout=None):
             cmd += ["-6"]
     dlog("provider", f"POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=to + 20, env=_curl_env())
+        r = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, timeout=to + 20, env=_curl_env())
     except FileNotFoundError:
         raise RuntimeError("curl not found. Run: pkg install curl")
     except subprocess.TimeoutExpired:
@@ -1258,7 +1260,7 @@ def call_provider(provider, body, timeout=None):
         dlog("provider", f"via tunnel gave no response (rc={r.returncode}); retrying direct once", "WARN")
         direct = [c for c in cmd if c != "-x" and c != warp_proxy and c != "-6"]
         try:
-            r = subprocess.run(direct, capture_output=True, timeout=to + 20, env=_curl_env())
+            r = subprocess.run(direct, input=payload.encode("utf-8"), capture_output=True, timeout=to + 20, env=_curl_env())
         except subprocess.TimeoutExpired:
             raise RuntimeError("request provider timeout")
 
@@ -1795,7 +1797,7 @@ def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeou
     cmd = _curl_prefix(binary) + ["-sS", "-X", "POST", url,
            "-H", "Content-Type: application/json",
            "--connect-timeout", "10", "--max-time", str(timeout),
-           "-w", "\n---ST:%{http_code}---", "-d", payload]
+           "-w", "\n---ST:%{http_code}---", "--data-binary", "@-"]
     if headers_profile == "opencode":
         cmd += ["-H", "User-Agent: opencode/stable/2.3.0/cli", "-H", "x-opencode-client: cli"]
     if warp_proxy:
@@ -1804,7 +1806,7 @@ def _st_call(binary, url, payload, warp_proxy, use_ipv6, headers_profile, timeou
         cmd += ["-6"]
     t0 = time.time()
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=timeout + 10, env=_curl_env())
+        r = subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, timeout=timeout + 10, env=_curl_env())
         raw = (r.stdout or b"").decode("utf-8", "replace")
         status = 0
         body = raw
@@ -1925,7 +1927,7 @@ class _Shim:
 def proxy_chat_stream(handler, provider, body, cfg, transform=False):
     """Relay SSE incrementally (headers dumped to a temp file, body streamed)."""
     import time as _t
-    to = int(provider.get("timeout", 120))
+    to = int(provider.get("streamTimeout") or max(int(provider.get("timeout", 120)), 900))  # 15 min floor for long generations
     base = provider.get("baseUrl", "").rstrip("/")
     url = base + "/chat/completions"
     payload = json.dumps(body)
@@ -1944,7 +1946,7 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
         cmd = _curl_prefix() + ["-sS", "-N", "-X", "POST", url,
                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
                "--connect-timeout", "15", "--max-time", str(to + 10),
-               "-D", "-", "-d", payload]
+               "-D", "-", "--data-binary", "@-"]
         for _k, _v in _provider_headers(provider).items():
             cmd += ["-H", f"{_k}: {_v}"]
         if auth:
@@ -1955,10 +1957,15 @@ def proxy_chat_stream(handler, provider, body, cfg, transform=False):
                 cmd += ["-6"]
         dlog("provider", f"STREAM POST {url} via={'warp:' + warp_proxy if warp_proxy else 'direct'} model={body.get('model')}")
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_curl_env())
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_curl_env())
         except FileNotFoundError:
             handler.send_json({"error": {"message": "curl not found. Run: pkg install curl"}}, status=502)
             return
+        try:
+            proc.stdin.write(payload.encode("utf-8"))
+            proc.stdin.close()
+        except Exception as _wex:
+            dlog("provider", f"stdin payload write failed: {_wex}", "WARN")
         # Read response headers straight from curl's stdout pipe.
         # Via an HTTP proxy the first block is the CONNECT prelude; skip it.
         out = proc.stdout
@@ -2473,7 +2480,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization")
         self.end_headers()
 
+    def _fail(self, ex):
+        dlog("http", f"{self.command} {self.path} crashed: {type(ex).__name__}: {ex}", "ERROR")
+        try:
+            self.send_json({"error": {"message": f"Internal error: {type(ex).__name__}: {ex}",
+                                      "type": "server_error"}}, status=500)
+        except Exception:
+            pass
+
     def do_GET(self):
+        try:
+            return self._do_get()
+        except Exception as ex:
+            self._fail(ex)
+
+    def do_POST(self):
+        try:
+            return self._do_post()
+        except Exception as ex:
+            self._fail(ex)
+
+    def _do_get(self):
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
             return self.send_html(HTML.replace("__VERSION__", VERSION))
@@ -2533,7 +2560,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"object": "list", "data": models})
         self.send_json({"error": {"message": "Not found"}}, status=404)
 
-    def do_POST(self):
+    def _do_post(self):
         path = urlparse(self.path).path
         self._body_bytes = None
         # Always consume the request body first: an early 401/404 reply otherwise leaves
