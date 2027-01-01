@@ -71,7 +71,6 @@ DEFAULT_CONFIG = {
         "warpProtocol": "wireguard",
         "autoRotate": True,           # auto-rotate on limit
         "rotateMode": "auto",          # auto | manual
-        "pauseAutoRotate": True,       # skip automatic rotations while an ADB debug session is attached
         "resumeAfterRotation": True,  # retry request after rotate
         "maxRotationsPerHour": 30,
         "wgcfBin": "wgcf",
@@ -984,38 +983,34 @@ def rotate_tor(cfg):
                 pass
 
 
-def _debug_session_active():
-    """True while an ADB session is attached (adb server listens on 127.0.0.1:5037 = 0x13AD)."""
-    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-        try:
-            with open(path, "r") as f:
-                lines = f.readlines()[1:]
-        except Exception:
-            continue
-        for ln in lines:
-            parts = ln.split()
-            if len(parts) < 4:
-                continue
-            local, state = parts[1], parts[3]
-            if state != "0A":  # LISTEN
-                continue
-            try:
-                port = int(local.split(":")[1], 16)
-            except Exception:
-                continue
-            if port == 5037:
-                return True
-    return False
+_auto_rotate_paused_until = 0.0
+
+
+def pause_auto_rotate(minutes=30):
+    """Pause automatic rotations for N minutes (used while debugging over ADB)."""
+    global _auto_rotate_paused_until
+    try:
+        m = float(minutes)
+    except Exception:
+        m = 30.0
+    m = max(0.5, min(m, 24 * 60))
+    _auto_rotate_paused_until = time.time() + m * 60
+    dlog("rotate", f"auto-rotate paused for {m:g} min (debug session)")
+    return {"pausedUntil": datetime.fromtimestamp(_auto_rotate_paused_until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "minutes": m}
+
+
+def auto_rotate_paused():
+    return time.time() < _auto_rotate_paused_until
 
 
 def auto_rotate_allowed(cfg):
-    """Auto mode only: skip automatic rotations while a debug session is attached
-    (rotationMode=auto also respects manual override from the dashboard)."""
+    """Automatic rotations run only in auto mode and when nobody paused them."""
     e = cfg.get("egress", {})
     if e.get("rotateMode", "auto") != "auto":
         return False
-    if e.get("pauseAutoRotate") and _debug_session_active():
-        dlog("rotate", "debug session detected -> auto-rotate paused", "WARN")
+    if auto_rotate_paused():
+        dlog("rotate", "auto-rotate is paused (debug session) -> skipping", "WARN")
         return False
     return True
 
@@ -2198,7 +2193,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:10px">
         <span class="switch"><input type="checkbox" id="eAuto"><label for="eAuto" style="margin:0">Auto-rotate on limit</label></span>
         <span class="switch"><input type="checkbox" id="eResume"><label for="eResume" style="margin:0">Retry after rotate</label></span>
-        <span class="switch"><input type="checkbox" id="ePause"><label for="ePause" style="margin:0">Pause auto-rotate while debugging (ADB)</label></span>
+        <span class="switch"><input type="checkbox" id="ePause"><label for="ePause" style="margin:0">Pause auto-rotate for 30 min (debugging)</label></span>
       </div>
       <div class="row" style="margin-top:12px"><button onclick="saveEgressConfig()">Save egress</button></div>
     </div>
@@ -2297,7 +2292,7 @@ async function refreshEgress(){
   $("#egExitIp").textContent=s.currentExitIp||EG.currentPublicIp||"—";$("#egCount").textContent=(s.hourlyCount||0)+" / "+(e.maxRotationsPerHour||30);
   $("#egBurned").textContent=(s.burnedIps||[]).length;$("#egRequests").textContent=(s.usage?.requests||0);
   $("#eBackend").value=e.backend||"warp";$("#eMode").value=e.rotateMode||"auto";$("#eCap").value=e.maxRotationsPerHour||30;$("#eWgcf").value=e.wgcfBin||"wgcf";$("#eLarp").value=e.externalServerUrl||"";
-  $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;$("#ePause").checked=e.pauseAutoRotate!==false;
+  $("#eAuto").checked=!!e.autoRotate;$("#eResume").checked=!!e.resumeAfterRotation;$("#ePause").checked=!!EG.autoRotatePaused;
   const tr=$("#tblRot tbody");tr.innerHTML="";(s.rotations||[]).slice().reverse().slice(0,30).forEach(r=>{const row=document.createElement("tr");row.innerHTML=`<td>${fmtTime(r.time)}</td><td>${r.backend}</td><td><code>${(r.newIdentity||"—").slice(0,24)}</code></td><td>${r.outcome}${r.error?" — "+r.error:""}</td>`;tr.appendChild(row);});
 }
 function copyText(s){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(()=>toast("Copied to clipboard")).catch(()=>fallbackCopy(s));}else fallbackCopy(s);}
@@ -2312,7 +2307,7 @@ async function doRestart(){if(!confirm("Restart server now?"))return;try{await a
 async function doUpdate(){$("#updResult").textContent="Updating...";try{const r=await api("/api/update",{method:"POST",body:JSON.stringify({})});$("#updResult").textContent=r.ok?(r.changed?("OK "+r.before+"→"+r.after):"up to date"):("Failed: "+(r.output||r.error||"").slice(0,120));toast(r.ok?"Update OK":"Update failed",r.ok);if(r.changed)setTimeout(()=>location.reload(),1500);}catch(e){$("#updResult").textContent="Failed: "+e.message;}}
 async function doProbe(){$("#probeResult").textContent="Probing...";try{const r=await api("/api/probe");$("#probeResult").textContent=`backend=${r.backend} · ip=${r.ip} · warpRunning=${r.wireproxyRunning}`;}catch(e){$("#probeResult").textContent="Failed: "+e.message;}}
 async function saveSettings(){CFG.settings.host=$("#sHost").value.trim()||"0.0.0.0";CFG.settings.port=parseInt($("#sPort").value)||8080;CFG.settings.displayName=$("#sName").value.trim();CFG.settings.autoUpdate=$("#sAutoUp").checked;await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Saved (restart to change port)");refresh();}
-async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,pauseAutoRotate:$("#ePause").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});toast("Egress saved");refreshEgress();}
+async function saveEgressConfig(){CFG.egress={backend:$("#eBackend").value,rotateMode:$("#eMode").value,autoRotate:$("#eAuto").checked,resumeAfterRotation:$("#eResume").checked,maxRotationsPerHour:parseInt($("#eCap").value)||30,wgcfBin:$("#eWgcf").value.trim()||"wgcf",externalServerUrl:$("#eLarp").value.trim()};await api("/api/config",{method:"POST",body:JSON.stringify(CFG)});if($("#ePause").checked){await api("/api/egress/pause",{method:"POST",body:JSON.stringify({minutes:30})});}else{await api("/api/egress/resume",{method:"POST",body:JSON.stringify({})});}toast("Egress saved");refreshEgress();}
 async function doResetRotate(){if(!confirm("Reset counters + rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Reset & rotate...";try{const r=await api("/api/reset",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Counters reset. Rotation: <b>"+(r.rotation?.ok?"OK":"FAILED")+"</b> — "+(r.rotation?.identity||r.rotation?.error||"")+" | Exit IP: "+(r.rotation?.state?.currentExitIp||"—");toast("Reset & rotate done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 async function doRotate(){if(!confirm("Rotate now? (uses this hour's rotation quota)"))return;$("#egressResult").textContent="Rotate...";try{const r=await api("/api/egress/rotate",{method:"POST",body:JSON.stringify({})});$("#egressResult").innerHTML="Rotate: <b>"+(r.ok?"OK":"FAILED")+"</b> — "+(r.identity||r.error||"");toast("Rotation done");refreshEgress();}catch(e){$("#egressResult").textContent="Failed: "+e.message;}}
 
@@ -2411,7 +2406,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/egress":
             cfg = load_config()
             st = load_egress_state()
-            return self.send_json({"egress": cfg["egress"], "state": st, "currentPublicIp": st.get("currentExitIp") or probe_exit_ip()})
+            return self.send_json({"egress": cfg["egress"], "state": st,
+                                   "autoRotatePaused": auto_rotate_paused(),
+                                   "pausedUntil": (datetime.fromtimestamp(_auto_rotate_paused_until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                                   if auto_rotate_paused() else ""),
+                                   "currentPublicIp": st.get("currentExitIp") or probe_exit_ip()})
         if path == "/api/pools":
             return self.send_json(pool_status(load_config()))
         if path == "/api/egress/history":
@@ -2502,6 +2501,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/reset":
             cfg = load_config()
             return self.send_json(reset_and_rotate(cfg, self.read_json().get("backend")))
+        if path == "/api/egress/pause":
+            body = self.read_json()
+            return self.send_json({"ok": True, **pause_auto_rotate(body.get("minutes", 30))})
+        if path == "/api/egress/resume":
+            global _auto_rotate_paused_until
+            _auto_rotate_paused_until = 0.0
+            dlog("rotate", "auto-rotate resumed")
+            return self.send_json({"ok": True, "paused": False})
         if path == "/api/egress/rotate":
             cfg = load_config()
             res = rotate_identity(cfg, self.read_json().get("backend"))
