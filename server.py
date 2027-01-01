@@ -313,20 +313,76 @@ def fallback_provider(cfg, exclude=None):
     return None
 
 
-_pool_cooldown = {}  # provider name -> epoch seconds until this pool is worth trying again
+# provider name -> {"until": epoch, "identity": exit IP that was refused, "retryAfter": seconds}
+# A free pool's quota is tracked per exit identity (IPv6 /64), like LarpCode does:
+# a refusal from one exit address does not mean a fresh WARP exit address is spent too.
+_pool_cooldown = {}
+
+
+def _ip_identity(ip):
+    """Canonical bucket for a public exit IP: IPv6 -> its /64 prefix, IPv4 -> exact."""
+    ip = (ip or "").strip()
+    if not ip:
+        return ""
+    if ":" in ip:
+        return ":".join(ip.split(":")[:4])
+    return ip
 
 
 def _pool_available(name):
-    return time.time() >= _pool_cooldown.get(name, 0)
+    ent = _pool_cooldown.get(name)
+    if not ent:
+        return True
+    until = ent.get("until", 0) if isinstance(ent, dict) else float(ent or 0)
+    if time.time() >= until:
+        return True
+    # A different exit identity is a fresh quota bucket for this pool (quota is per
+    # exit IP / /64, not global): stop holding the cooldown for the old address.
+    if isinstance(ent, dict):
+        was = ent.get("identity", "")
+        try:
+            now = _ip_identity(load_egress_state().get("currentExitIp") or "")
+        except Exception:
+            now = ""
+        if was and now and was != now:
+            return True
+    return False
 
 
-def _note_pool_cooldown(name, retry_after):
-    """Remember a pool refusal for retry-after seconds (min 60s) so we don't hammer it."""
+def _pool_cooldown_left(name):
+    """Seconds left on a pool cooldown that still applies to the current exit, else 0."""
+    if _pool_available(name):
+        return 0
+    return max(0, int(_pool_cooldown_until(name) - time.time()))
+
+
+def _pool_cooldown_until(name):
+    ent = _pool_cooldown.get(name)
+    if isinstance(ent, dict):
+        return ent.get("until", 0)
+    return float(ent or 0)
+
+
+def _note_pool_cooldown(name, retry_after, from_probe=False):
+    """Remember a pool refusal for retry-after seconds (min 60s) so we don't hammer it.
+    from_probe=True (pool status cards / check.py) must never push the reset further out."""
+    if from_probe and not _pool_available(name):
+        return  # already cooling: a status probe does not extend the pool's own counter
     wait = int(retry_after or 0)
     if wait <= 0:
         wait = 60
-    _pool_cooldown[name] = time.time() + wait
-    dlog("pool", f"{name} refused; cooling down {wait}s (next try at {datetime.fromtimestamp(_pool_cooldown[name], timezone.utc).strftime('%H:%M:%SZ')})", "WARN")
+    until = time.time() + wait
+    if from_probe and isinstance(_pool_cooldown.get(name), dict):
+        prev = _pool_cooldown[name].get("until", 0)
+        if prev > until:
+            return  # keep the earliest known end; never extend from a status probe
+    ident = ""
+    try:
+        ident = _ip_identity(load_egress_state().get("currentExitIp") or "")
+    except Exception:
+        ident = ""
+    _pool_cooldown[name] = {"until": until, "identity": ident, "retryAfter": wait}
+    dlog("pool", f"{name} refused; cooling down {wait}s (next try at {datetime.fromtimestamp(until, timezone.utc).strftime('%H:%M:%SZ')})", "WARN")
 
 
 def active_provider(cfg):
@@ -671,15 +727,25 @@ def _probe_pool(provider):
 def pool_status(cfg):
     out = []
     for p in cfg.get("providers", []):
-        entry = {"name": p.get("name"), "baseUrl": p.get("baseUrl"), "models": p.get("models", []),
+        name = p.get("name")
+        cooling = not _pool_available(name)
+        entry = {"name": name, "baseUrl": p.get("baseUrl"), "models": p.get("models", []),
                  "fallback": bool(p.get("fallback")), "usesWarp": bool(_provider_uses_warp(p)), "live": None,
-                 "coolingDown": not _pool_available(p.get("name")),
-                 "cooldownEndsAt": (datetime.fromtimestamp(_pool_cooldown[p.get("name")], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                                    if p.get("name") in _pool_cooldown and not _pool_available(p.get("name")) else "")}
-        if not p.get("fallback") or (cfg.get("settings", {}).get("poolProbe", True)):
+                 "coolingDown": cooling,
+                 "cooldownEndsAt": (datetime.fromtimestamp(_pool_cooldown_until(name), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                    if cooling else ""),
+                 "cooldownFromExit": ((_pool_cooldown.get(name) or {}).get("identity", "")
+                                      if isinstance(_pool_cooldown.get(name), dict) else "")}
+        if cooling:
+            # do not send a live request while the pool is known to be cooling:
+            # the provider restarts its Retry-After window on every attempt, so probing
+            # would keep pushing the reset time further away. Show the remembered state.
+            entry["live"] = {"ok": False, "status": 429, "retryAfter": max(0, int(_pool_cooldown_until(name) - time.time())),
+                             "error": "limit", "cached": True, "recentExitIp": entry["cooldownFromExit"]}
+        elif not p.get("fallback") or (cfg.get("settings", {}).get("poolProbe", True)):
             entry["live"] = _probe_pool(p)
             if entry["live"].get("status") == 429:
-                _note_pool_cooldown(p.get("name"), entry["live"].get("retryAfter"))
+                _note_pool_cooldown(name, entry["live"].get("retryAfter"), from_probe=True)
         out.append(entry)
     return {"pools": out, "primary": (default_provider(cfg) or {}).get("name"),
             "fallback": (fallback_provider(cfg) or {}).get("name"), "checkedAt": now_iso()}
