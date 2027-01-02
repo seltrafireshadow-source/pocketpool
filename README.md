@@ -124,6 +124,8 @@ actually answered, and the reset countdown when a pool is empty.
 
 - Button **Update now** (tab Settings) runs `git pull`.
 - **Auto-update on start** (toggle in Settings) pulls updates each start.
+- Tools and their config keys are listed in `REQUIREMENTS.md` (swap curl-impersonate,
+  wgcf, wireproxy or tor by pointing the matching `egress` key at another binary).
 
 ## Files
 
@@ -132,6 +134,7 @@ server.py          # server + dashboard + routing engine (single file)
 check.py           # one-command check: pools + real chat request
 install.sh         # one-time setup: python + wgcf + wireproxy + curl-impersonate + libc++
 start.sh           # run the server
+REQUIREMENTS.md    # every tool, config key and endpoint - change a tool in one place
 .gitignore         # config.json & egress-state.json are not committed
 ```
 

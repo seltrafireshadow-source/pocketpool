@@ -20,7 +20,10 @@ fi
 PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
 
 command -v curl >/dev/null 2>&1 || pkg install -y curl
+command -v git >/dev/null 2>&1 || pkg install -y git
 command -v proot >/dev/null 2>&1 || pkg install -y proot
+# procps gives pgrep/pkill (optional: tunnel reuse still works by probing the port)
+command -v pgrep >/dev/null 2>&1 || pkg install -y procps 2>/dev/null || true
 [ -f "$PREFIX/etc/tls/cert.pem" ] || pkg install -y ca-certificates
 # libc++ is required by the curl-impersonate Android binary (otherwise: CANNOT LINK EXECUTABLE)
 command -v libc++_shared.so >/dev/null 2>&1 || { [ -f "$PREFIX/lib/libc++_shared.so" ] || pkg install -y libc++; }
@@ -48,7 +51,7 @@ echo "[2/4] wgcf (Cloudflare WARP identity registration) ..."
 if command -v wgcf >/dev/null 2>&1; then
   echo "      OK: $(wgcf --version 2>&1 | head -1)"
 else
-  # resolusi versi terbaru dari GitHub API (fallback: 2.3.1)
+  # resolve the latest version from the GitHub API (fallback: 2.3.1)
   VER=$(curl -s https://api.github.com/repos/ViRb3/wgcf/releases/latest \
         | "$PY" -c "import sys,json;print(json.load(sys.stdin)['tag_name'].lstrip('v'))" 2>/dev/null || echo "2.3.1")
   URL="https://github.com/ViRb3/wgcf/releases/latest/download/wgcf_${VER}_linux_${SUFFIX}"
